@@ -14,9 +14,9 @@ usage() {
   cat <<'EOF'
 Usage: scripts/appimage/clean-run.sh <path-to-AppImage>
 
-Launch the AppImage as an unprivileged user in the clean desktop image and
-prove a window appears: assert fusermount3 and /dev/fuse, start Xvfb, run the
-artifact from / with a photos directory, and wait up to 30 s for the window.
+Launch the AppImage as an unprivileged user in the clean desktop image, prove a
+window appears, then send ctrl+Return and prove the three fixtures convert to
+three valid JPEGs with the sources byte-identical and the app still alive.
 
 Environment:
   HIC_CONTAINER_ENGINE  Container engine (default: docker, else podman).
@@ -182,10 +182,115 @@ done
 end_ns="$(date +%s%N)"
 window_wait_s="$(awk -v ms=$(( (end_ns - start_ns) / 1000000 )) 'BEGIN { printf "%.1f", ms / 1000 }')"
 window_title="$(xdotool getwindowname "$window_id" 2>/dev/null || printf 'unknown')"
+echo "clean: window appeared: \"$window_title\" after ${window_wait_s}s"
+
+# Under Xvfb there is no window manager, so windowactivate cannot work: input
+# focus is set directly with windowfocus and then read back.
+focus_window() {
+  local ids id focused
+  mapfile -t ids < <(xdotool search --name 'HEIC Image Converter' 2>/dev/null || true)
+  for id in "${ids[@]}"; do
+    if xdotool windowfocus "$id" 2>/dev/null; then
+      focused="$(xdotool getwindowfocus 2>/dev/null || true)"
+      if [[ "$focused" == "$id" ]]; then
+        window_id="$id"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+focus_method="windowfocus"
+focus_deadline_ns="$(( $(date +%s%N) + 10000000000 ))"
+until focus_window; do
+  if (( $(date +%s%N) >= focus_deadline_ns )); then
+    echo "clean: could not focus the window (xdotool windowfocus); getwindowfocus reports \"$(xdotool getwindowfocus 2>/dev/null || printf 'none')\"" >&2
+    cat "$HOME/app.log" >&2 || true
+    exit 32
+  fi
+  sleep 0.25
+done
+echo "clean: focused window $window_id ($focus_method confirmed by getwindowfocus)"
+
+jpeg_magic() {
+  od -An -tx1 -N3 -- "$1" 2>/dev/null | tr -d ' \n'
+}
+
+expected=(photo.jpg rotated.jpg mix-08-screenshot.jpg)
+
+sends=0
+last_send_ns=0
+conversion_start_ns="$(date +%s%N)"
+while :; do
+  valid=0
+  present=0
+  for name in "${expected[@]}"; do
+    file="$photos/$name"
+    if [[ -e "$file" ]]; then
+      present=$((present + 1))
+      if [[ -s "$file" && "$(jpeg_magic "$file")" == "ffd8ff" ]]; then
+        valid=$((valid + 1))
+      fi
+    fi
+  done
+  (( valid == ${#expected[@]} )) && break
+
+  now_ns="$(date +%s%N)"
+  if (( present == 0 && sends < 3 )); then
+    elapsed_ns=$((now_ns - conversion_start_ns))
+    if (( sends == 0 ? elapsed_ns >= 2000000000 : now_ns - last_send_ns >= 8000000000 )); then
+      if ! kill -0 "$app_pid" 2>/dev/null; then
+        echo "clean: the app exited before writing any output" >&2
+        cat "$HOME/app.log" >&2 || true
+        exit 33
+      fi
+      if ! focus_window; then
+        echo "clean: lost window focus before sending ctrl+Return" >&2
+        exit 32
+      fi
+      if ! xdotool key --clearmodifiers ctrl+Return 2>/dev/null; then
+        echo "clean: xdotool key --clearmodifiers ctrl+Return failed" >&2
+        cat "$HOME/app.log" >&2 || true
+        exit 34
+      fi
+      sends=$((sends + 1))
+      last_send_ns=$now_ns
+      echo "clean: sent ctrl+Return (attempt $sends) to window $window_id"
+    fi
+  fi
+
+  if (( (now_ns - conversion_start_ns) / 1000000 >= 60000 )); then
+    echo "clean: the three JPEGs were not all valid within 60 s (valid $valid/${#expected[@]})" >&2
+    for name in "${expected[@]}"; do
+      file="$photos/$name"
+      if [[ -e "$file" ]]; then
+        echo "clean:   $name: $(stat -c %s "$file") bytes, magic $(jpeg_magic "$file")" >&2
+      else
+        echo "clean:   $name: missing" >&2
+      fi
+    done
+    cat "$HOME/app.log" >&2 || true
+    exit 35
+  fi
+  sleep 0.25
+done
+conversion_s="$(awk -v ms=$(( ($(date +%s%N) - conversion_start_ns) / 1000000 )) 'BEGIN { printf "%.1f", ms / 1000 }')"
+
+outputs=0
+for name in "${expected[@]}"; do
+  file="$photos/$name"
+  if [[ ! -s "$file" || "$(jpeg_magic "$file")" != "ffd8ff" ]]; then
+    echo "clean: output $name is missing, empty, or does not begin with FF D8 FF (magic $(jpeg_magic "$file"))" >&2
+    cat "$HOME/app.log" >&2 || true
+    exit 36
+  fi
+  outputs=$((outputs + 1))
+  printf -v "output$outputs" '%s %s bytes ff-d8-ff' "$name" "$(stat -c %s "$file")"
+done
 
 alive=no
 kill -0 "$app_pid" 2>/dev/null && alive=yes
-outputs="$(find "$photos" -maxdepth 1 -type f -name '*.jpg' | wc -l)"
 sources=changed
 if sha256sum --quiet -c "$HOME/source.sha256" >/dev/null 2>&1; then
   sources=unchanged
@@ -198,11 +303,17 @@ fi
   echo "window_title=$window_title"
   echo "window_id=$window_id"
   echo "window_wait_s=$window_wait_s"
+  echo "focus_method=$focus_method"
+  echo "sends=$sends"
+  echo "conversion_s=$conversion_s"
   echo "outputs=$outputs"
+  echo "output1=$output1"
+  echo "output2=$output2"
+  echo "output3=$output3"
   echo "sources=$sources"
   echo "alive=$alive"
 } > "$HOME/result.txt"
-echo "clean: window appeared: \"$window_title\" after ${window_wait_s}s"
+echo "clean: converted 3 fixtures to JPEGs in ${conversion_s}s after $sends ctrl+Return send(s)"
 CONTAINER
 )"
 
@@ -241,9 +352,20 @@ user_uid="$(result_value uid)"
 fusermount_path="$(result_value fusermount3)"
 window_title="$(result_value window_title)"
 window_wait_s="$(result_value window_wait_s)"
+focus_method="$(result_value focus_method)"
+sends="$(result_value sends)"
+conversion_s="$(result_value conversion_s)"
 outputs="$(result_value outputs)"
+output1="$(result_value output1)"
+output2="$(result_value output2)"
+output3="$(result_value output3)"
 sources="$(result_value sources)"
 alive="$(result_value alive)"
+
+[[ "$user_uid" == "1000" ]] || die "clean-run: expected the app to run as uid 1000, but the result reported uid ${user_uid:-unknown}"
+[[ "$outputs" == "3" ]] || die "clean-run: expected 3 JPEG outputs, but the result reported ${outputs:-none}"
+[[ "$sources" == "unchanged" ]] || die "clean-run: the source fixtures were not byte-identical after conversion"
+[[ "$alive" == "yes" ]] || die "clean-run: the app process was not alive after conversion"
 
 echo
 echo "==> Clean-box summary"
@@ -257,7 +379,13 @@ echo "user: $user (uid $user_uid, non-root)"
 echo "fusermount3: $fusermount_path"
 echo "window: \"$window_title\""
 echo "window wait: ${window_wait_s}s"
+echo "focus: $focus_method (getwindowfocus matched)"
+echo "ctrl+Return sends: $sends"
+echo "conversion time: ${conversion_s}s"
 echo "outputs: $outputs"
-echo "sources: $sources"
-echo "app alive: $alive"
-echo "clean-run: PASS (window \"$window_title\" after ${window_wait_s}s as uid $user_uid)"
+echo "  $output1"
+echo "  $output2"
+echo "  $output3"
+echo "sources unchanged"
+echo "alive: yes"
+echo "clean-run: PASS (window \"$window_title\" after ${window_wait_s}s, 3 JPEGs in ${conversion_s}s, sources untouched, app alive as uid $user_uid)"
