@@ -10,11 +10,15 @@ trap '[[ -z "$work" ]] || rm -rf -- "$work"' EXIT
 usage() {
   cat <<'EOF'
 Usage: scripts/appimage/dependencies.sh --write
+       scripts/appimage/dependencies.sh --check [path]
 
 Generate THIRD-PARTY-DEPENDENCIES.md, the committed inventory of the Rust
 normal-dependency graph and the npm production tree.
 
-  --write  Regenerate the committed inventory in place.
+  --write         Regenerate the committed inventory in place.
+  --check [path]  Regenerate to a temporary file and compare it with the
+                  committed inventory, or with path when given. Exits
+                  non-zero on any difference.
 EOF
 }
 
@@ -30,7 +34,7 @@ write_inventory() {
     command -v "$tool" >/dev/null 2>&1 || die "dependencies: required tool not found on PATH: $tool"
   done
 
-  work="$(mktemp -d "${TMPDIR:-/tmp}/heic-deps.XXXXXX")"
+  [[ -n "$work" ]] || work="$(mktemp -d "${TMPDIR:-/tmp}/heic-deps.XXXXXX")"
   local tree_file metadata_file npm_ls_file
   tree_file="$work/rust-tree.txt"
   metadata_file="$work/cargo-metadata.json"
@@ -92,6 +96,14 @@ function cell(value) {
   return String(value).trim().replace(/\|/g, '\\|');
 }
 
+function requireLicense(value, label) {
+  const license = String(value == null ? '' : value).trim();
+  if (license === '' || /^(unknown|noassertion)$/i.test(license)) {
+    fail('no license identifier for ' + label);
+  }
+  return license;
+}
+
 const metadata = JSON.parse(fs.readFileSync(metadataPath, 'utf8'));
 const packages = new Map();
 for (const pkg of metadata.packages) {
@@ -117,8 +129,8 @@ for (const raw of fs.readFileSync(treePath, 'utf8').split('\n')) {
 
   const pkg = packages.get(key);
   if (!pkg) fail('Rust component ' + name + ' v' + version + ' is in the cargo tree but not in cargo metadata');
-  const license = typeof pkg.license === 'string' ? pkg.license.trim() : '';
-  if (license === '') fail('no license identifier for Rust component ' + name + ' v' + version);
+  const license = requireLicense(typeof pkg.license === 'string' ? pkg.license : '',
+    'Rust component ' + name + ' v' + version);
   const source = (pkg.repository || pkg.homepage || '').trim()
     || 'https://crates.io/crates/' + name + '/' + version;
   rust.set(key, { name, version, license, source });
@@ -169,8 +181,7 @@ for (const name of Array.from(npmNames).sort(cmp)) {
   } catch (error) {
     fail('cannot read ' + pkgPath + ' for npm component ' + name);
   }
-  const license = npmLicense(pkg);
-  if (license === '') fail('no license identifier for npm component ' + name + '@' + pkg.version);
+  const license = requireLicense(npmLicense(pkg), 'npm component ' + name + '@' + pkg.version);
   const source = npmSource(pkg) || 'https://www.npmjs.com/package/' + name + '/v/' + pkg.version;
   npm.push({ name, version: pkg.version, license, source });
 }
@@ -217,10 +228,36 @@ NODE
   printf 'dependencies: wrote %s\n' "$out"
 }
 
+check_inventory() {
+  local target=$1 display=$1 generated
+  if [[ "$target" == "$inventory" ]]; then
+    display="THIRD-PARTY-DEPENDENCIES.md"
+  fi
+  [[ -f "$target" ]] || die "dependencies: inventory not found: $target"
+
+  work="$(mktemp -d "${TMPDIR:-/tmp}/heic-deps-check.XXXXXX")"
+  generated="$work/generated-inventory.md"
+  write_inventory "$generated" >/dev/null
+
+  if cmp -s -- "$generated" "$target"; then
+    printf 'dependencies: inventory is current: %s\n' "$display"
+    return 0
+  fi
+
+  printf 'dependencies: %s differs from the generated inventory\n' "$display" >&2
+  diff -u --label "$display" --label 'generated inventory' -- "$target" "$generated" >&2 || true
+  printf '%s\n' 'THIRD-PARTY-DEPENDENCIES.md is stale; run scripts/appimage/dependencies.sh --write' >&2
+  return 1
+}
+
 case "${1-}" in
   --write)
     [[ "$#" -eq 1 ]] || die "dependencies: --write takes no other arguments"
     write_inventory "$inventory"
+    ;;
+  --check)
+    [[ "$#" -le 2 ]] || die "dependencies: --check takes at most one path"
+    check_inventory "${2:-$inventory}"
     ;;
   -h | --help)
     usage
