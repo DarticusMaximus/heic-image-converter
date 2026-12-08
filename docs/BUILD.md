@@ -744,6 +744,83 @@ proves the comparison is numeric (`GLIBC_2.4` sorts below `GLIBC_2.39`), so a
 string compare cannot pass by luck. The selftest runs on every check, not only
 on request.
 
+### Licences inside the AppImage
+
+The artifact carries the licence set at
+`/usr/share/doc/heic-image-converter/`: eight files, copied verbatim from the
+repository root at build time.
+
+| Path inside the AppImage | Source in the repository |
+|---|---|
+| `/usr/share/doc/heic-image-converter/LICENSE` | `LICENSE` |
+| `/usr/share/doc/heic-image-converter/THIRD-PARTY-NOTICES.md` | `THIRD-PARTY-NOTICES.md` |
+| `/usr/share/doc/heic-image-converter/THIRD-PARTY-DEPENDENCIES.md` | `THIRD-PARTY-DEPENDENCIES.md` |
+| `/usr/share/doc/heic-image-converter/licenses/README.md` | `licenses/README.md` |
+| `/usr/share/doc/heic-image-converter/licenses/SHA256SUMS` | `licenses/SHA256SUMS` |
+| `/usr/share/doc/heic-image-converter/licenses/Apache-2.0.txt` | `licenses/Apache-2.0.txt` |
+| `/usr/share/doc/heic-image-converter/licenses/GPL-2.0.txt` | `licenses/GPL-2.0.txt` |
+| `/usr/share/doc/heic-image-converter/licenses/LGPL-3.0.txt` | `licenses/LGPL-3.0.txt` |
+
+The map lives in `src-tauri/tauri.conf.json` as
+`bundle.linux.appimage.files`. The Tauri CLI runs from `src-tauri/`, so each
+source is a `../` path; destinations must sit under `/usr/` or the bundler
+silently drops them. Only the AppImage carries this set — `bundle.targets`
+stays `"all"`, and the deb/rpm do not include it.
+
+To read the set out of a built artifact:
+
+```bash
+./heic-image-converter-0.1.0-x86_64.AppImage --appimage-extract
+ls squashfs-root/usr/share/doc/heic-image-converter/
+```
+
+`--appimage-extract` writes `squashfs-root/` in the current directory;
+`scripts/appimage/check.sh --dir squashfs-root` runs the licence and
+desktop-entry assertions against that tree without extracting again.
+
+**The inventory.** `THIRD-PARTY-DEPENDENCIES.md` lists every third-party
+component in the Linux build with a licence identifier and a source URL: the
+Rust normal-dependency graph (`cargo tree --locked --target
+x86_64-unknown-linux-gnu -e normal`, 372 rows when this was written) and the npm
+production tree (`npm ls --omit=dev --all`, 5 rows). Build-only tools
+(`tauri-build`, the AppImage toolchain) are excluded.
+`scripts/appimage/dependencies.sh --write` regenerates it;
+`scripts/appimage/dependencies.sh --check [path]` regenerates to a temporary
+file and byte-compares it with the committed file (or `path`), failing with
+`THIRD-PARTY-DEPENDENCIES.md is stale; run scripts/appimage/dependencies.sh
+--write`. Generation needs only `cargo`, `npm`, and `node`, and the output is
+deterministic — sorted rows, no timestamps, no absolute paths.
+
+**Where the drift check runs.** `scripts/appimage/build.sh` runs
+`scripts/appimage/dependencies.sh --check` inside the build container after
+`npm ci` and before `tauri build`, from the exported `HEAD` tree. A stale
+inventory stops the build before a bundle exists, so `scripts/ci.sh package`
+cannot ship an artifact that contradicts its committed inventory.
+
+**What the gate proves.** On the extracted artifact `scripts/appimage/check.sh`
+asserts that each of the eight files is present, a regular file, not a symlink,
+and non-empty; that its SHA-256 equals `git show HEAD:<path>`, so the claim ties
+to the committed bytes rather than whatever is in the working tree; that
+`sha256sum -c licenses/SHA256SUMS` passes inside the packaged directory; and
+that each document is the right one — `LICENSE` is GPL-3.0, the notice names
+libheif, libde265, x265, and heif-rs, and the inventory starts with its header,
+has both tables whose row counts match their headings, and gives `tauri`,
+`image`, `rayon`, `heif-rs`, and `react` a non-empty licence. It prints
+`licences: 8 files, <N> rust + <M> npm`. `check.sh --selftest` stages the `HEAD`
+documents and fails four mutations — a missing file, an altered byte, a
+truncated inventory, and a symlink — so the assertion can be proven to fail
+without an artifact.
+
+**What it does not prove.** The inventory is an inventory, not a bundle of each
+crate's or package's licence text: carrying it does not discharge every
+component's notice obligation. It also does not inventory or reproduce the texts
+of the GTK/WebKit runtime libraries linuxdeploy bundles — most of the artifact's
+size, under their own licences. And the check speaks only for the artifact it
+extracted at the `HEAD` it names: it certifies presence and byte-identity, not
+full redistribution compliance. The open codec obligations (F01–F03) are
+untouched — see [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md) §3–§4 and
+`docs/HEIC-SOURCE-REVIEW.md` §12.
+
 ### The one host prerequisite: fuse3
 
 The artifact cannot bundle FUSE. The AppImage runtime mounts its own squashfs
@@ -815,11 +892,12 @@ distributable Linux artifact.
 
 ### What this feature does not cover
 
-- **Licence notices.** The check does not read `THIRD-PARTY-NOTICES.md`; the
-  notice assertion is feature 04 of stage 04.
 - **The production CSP.** The artifact is built with the current
   `tauri.conf.json` CSP, which still carries the Vite dev origins. Rebuilding
   under the tightened production CSP is feature 05.
+
+The licence set, owed by feature 04 of stage 04, now ships inside the artifact;
+see [Licences inside the AppImage](#licences-inside-the-appimage).
 
 The network proof, owed by feature 03, now ships in the clean run: see
 [No-network proof](#no-network-proof).

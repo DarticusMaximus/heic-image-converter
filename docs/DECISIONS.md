@@ -1011,6 +1011,95 @@ Windows/macOS delivery takes ownership of its own proof.
 
 ---
 
+## D28 — The AppImage carries the licence set and a generated dependency inventory, and the package gate proves both
+
+**Context.** Stage 01 left a notice set — root `LICENSE` (GPL-3.0),
+`THIRD-PARTY-NOTICES.md`, and `licenses/{Apache-2.0,GPL-2.0,LGPL-3.0}.txt` with
+`licenses/SHA256SUMS` and `licenses/README.md` — hash-pinned by Rust tests but
+never placed in a bundle, and `THIRD-PARTY-NOTICES.md` §6 assigned the Rust and
+npm dependency inventory to stage 04. The AppImage is the first artifact handed
+to somebody outside the build machine, so the obligations have to be properties
+of the file rather than of the repository: a recipient who never sees this tree
+still gets the GPL text, the codec notice and component texts, and a list of
+what else is in the binary. Leaving the texts in the repository (rejected
+below) makes the promise unverifiable from the artifact.
+
+**Decision.**
+
+- **The set and its destination.** `bundle.linux.appimage.files` in
+  `src-tauri/tauri.conf.json` maps eight files to
+  `/usr/share/doc/heic-image-converter/`: `LICENSE`, `THIRD-PARTY-NOTICES.md`,
+  `THIRD-PARTY-DEPENDENCIES.md`, and
+  `licenses/{README.md,SHA256SUMS,Apache-2.0,GPL-2.0,LGPL-3.0}.txt`. Sources are
+  `../` paths because the CLI runs from `src-tauri/`, and every destination is
+  under `/usr/` because the bundler copies only the `usr/` tree of its staging
+  directory and silently drops anything else. `bundle.targets` stays `"all"`;
+  the deb/rpm do not carry the set, because Linux delivery is the AppImage. The
+  repository remains the source of truth: the bytes are copies of committed
+  files, and no packaging step fetches or reformats a licence text.
+- **The inventory is generated, not hand-written.**
+  `scripts/appimage/dependencies.sh --write` writes
+  `THIRD-PARTY-DEPENDENCIES.md` from the Linux normal-dependency graph
+  (`cargo tree --locked --target x86_64-unknown-linux-gnu -e normal`, workspace
+  root excluded, build-only tools absent) and the npm production tree
+  (`npm ls --omit=dev --all`), joining `cargo metadata --locked` and each
+  installed package's `package.json` for a licence identifier and a source URL
+  (repository, else homepage, else a registry URL). It fails closed on a
+  component with no licence identifier. `--check [path]` regenerates to a
+  temporary file and byte-compares it, failing with
+  `THIRD-PARTY-DEPENDENCIES.md is stale; run scripts/appimage/dependencies.sh
+  --write`. Output is deterministic — sorted rows, no timestamps. At the time of
+  writing it holds 372 Rust and 5 npm rows.
+- **The drift check sits in the package gate.**
+  `scripts/appimage/build.sh` runs
+  `scripts/appimage/dependencies.sh --check` inside the build container after
+  `npm ci` and before `tauri build`, from the exported `HEAD` tree, so a stale
+  inventory stops the build before a bundle exists.
+- **The artifact check ties the copies to `HEAD`.**
+  `scripts/appimage/check.sh` asserts, for each of the eight files, that it is
+  present, a regular file, not a symlink, and non-empty, and that its SHA-256
+  equals `git show HEAD:<path>`; that `sha256sum -c licenses/SHA256SUMS` passes
+  inside the packaged directory; and that each document is the right one by
+  content markers. It prints `licences: 8 files, <N> rust + <M> npm`.
+  `check.sh --dir <extracted-root>` runs the same assertions without
+  re-extracting, and `check.sh --selftest` stages the `HEAD` documents and fails
+  four mutations — missing file, altered byte, truncated inventory, and symlink.
+
+**Consequences.** No conversion, UI, settings, metadata, or IPC behavior changed;
+no licence viewer or user-facing screen was added, and the artifact grows by the
+eight files only (well under 1 MB). The check speaks only for the artifact it
+extracted at the `HEAD` it names; a stale or externally built AppImage is not
+evidence. The inventory is an inventory: it does **not** bundle each crate's or
+package's licence text, and it does not inventory or reproduce the texts of the
+GTK/WebKit runtime libraries linuxdeploy bundles, which make up most of the
+artifact's size. A green `licences:` line therefore says the committed set is
+present and unmodified; it does not say redistribution is fully compliant. The
+codec obligations F01–F03 are neither cleared nor accepted here — they stay
+exactly as `docs/HEIC-SOURCE-REVIEW.md` §12 records them, feature 07's to
+settle. This closes D26's owed notice assertion. `THIRD-PARTY-NOTICES.md` §6,
+`docs/BUILD.md`, `README.md`, and `docs/SSC-HANDOFF.md` state the set, the path,
+and these limits.
+
+**Alternatives.** Leave the notices in the repository and point at the repo URL
+(rejected: the recipient of a single file cannot obtain them, and a promise in a
+readme is not a property of the artifact); hand-copy the texts into a packaging
+script (rejected: copies drift from the committed originals with nothing to
+catch it); fetch licence texts at build time (rejected: the repository is the
+source of truth, and a network fetch would make the artifact's contents
+non-deterministic); bundle every crate's and package's licence text (rejected:
+hundreds of mostly identical files for little gain, and the GTK/WebKit gap
+would remain); check only that the files exist (rejected: presence without a
+byte comparison to `HEAD` cannot tell an altered or truncated document from the
+real one).
+
+**Revisit if.** Feature 07 clears or records an acceptance for F01–F03; the
+committed licence set changes; a release has to carry the GTK/WebKit runtime
+texts too; another bundle target (deb/rpm) starts shipping documentation; or the
+inventory's inputs move in a way that makes the pinned container and a host
+disagree.
+
+---
+
 ## Open questions for the PM
 
 1. ~~Is metadata preservation a feature or a non-goal? (Affects D8 and the

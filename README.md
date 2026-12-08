@@ -158,7 +158,13 @@ neither. Original images are never modified.
 GPL-3.0-or-later. See [LICENSE](LICENSE).
 
 The bundled codec stack and its license obligations are recorded in
-[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md). The packaged Linux AppImage
+carries that notice, the GPL-3.0 `LICENSE`, the texts under `licenses/`, and
+`THIRD-PARTY-DEPENDENCIES.md` — an inventory of the bundled Rust and npm
+components, with a licence and source for each — under
+`/usr/share/doc/heic-image-converter/` inside the file. Extract it with
+`--appimage-extract`; see
+[docs/BUILD.md](docs/BUILD.md#licences-inside-the-appimage).
 
 The strong copyleft is a direct consequence of the bundled codec archive,
 which merges **x265** (GPL-licensed) with libheif and libde265 into one static
