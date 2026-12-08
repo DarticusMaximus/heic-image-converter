@@ -118,6 +118,21 @@ version="$(awk '
 head_sha="$(git rev-parse HEAD)"
 container_name="heic-package-$$"
 
+# The container runs as root, so the files it writes are root-owned on the host
+# and a plain rm cannot remove them. Fall back to a throwaway container for the
+# delete rather than requiring sudo.
+remove_tree() {
+  local target=$1
+  [[ -e "$target" ]] || return 0
+  rm -rf -- "$target" 2>/dev/null || true
+  [[ -e "$target" ]] || return 0
+  if "$engine" image inspect "$image_tag" >/dev/null 2>&1; then
+    "$engine" run --rm -v "$(dirname -- "$target"):/w" "$image_tag" \
+      bash -c 'rm -rf -- "/w/$1"' _ "$(basename -- "$target")" >/dev/null 2>&1 || true
+  fi
+  [[ -e "$target" ]]
+}
+
 cleanup() {
   local status=$?
   trap - EXIT
@@ -125,9 +140,10 @@ cleanup() {
     "$engine" rm -f "$container_name" >/dev/null 2>&1 || true
   fi
   if [[ "$status" -eq 0 ]]; then
-    rm -rf -- "$pkg_dir/src" "$pkg_dir/out"
+    remove_tree "$pkg_dir/src" || printf 'appimage: warning: could not remove %s\n' "$pkg_dir/src" >&2
+    remove_tree "$pkg_dir/out" || printf 'appimage: warning: could not remove %s\n' "$pkg_dir/out" >&2
     if [[ "$created_pkg_dir" -eq 1 ]]; then
-      rm -rf -- "$pkg_dir"
+      rm -rf -- "$pkg_dir" 2>/dev/null || true
     fi
   else
     printf 'appimage: build failed; workspace kept for inspection: %s\n' "$pkg_dir" >&2
