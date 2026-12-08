@@ -160,6 +160,17 @@ cd /src
   echo "webkit2gtk-4.1: $(pkg-config --modversion webkit2gtk-4.1)"
 } | tee /out/build-env.txt
 
+# bindgen, which the heif-rs build script runs, needs libclang. The hosted runner
+# ships it; the pinned image does not, and this task may not edit the Dockerfile.
+# Install it in this throwaway container and record the version that ran.
+if ! ldconfig -p 2>/dev/null | grep -q 'libclang'; then
+  echo "==> Installing libclang-dev (bindgen, for the heif-rs build script)"
+  apt-get update
+  apt-get install -y --no-install-recommends libclang-dev
+  rm -rf /var/lib/apt/lists/*
+fi
+echo "libclang: $(ldconfig -p 2>/dev/null | awk '/libclang/ { print $1; exit }')" >> /out/build-env.txt
+
 echo "==> npm ci"
 npm ci
 echo "==> tauri build (appimage bundle)"
