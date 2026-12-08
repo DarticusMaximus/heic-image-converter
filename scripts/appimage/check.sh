@@ -104,13 +104,26 @@ desktop_field() {
 
 check_glibc_tree() {
   local root=$1 work=$2
-  local count=0 largest="" f rel vfile
+  local count=0 largest="" f rel vfile errfile ftype status err_text out
   vfile="$work/version-info.txt"
+  errfile="$work/readelf.err"
   while IFS= read -r -d '' f; do
-    file -b -- "$f" | grep -q 'ELF' || continue
-    count=$((count + 1))
-    readelf --version-info "$f" > "$vfile" 2>/dev/null || true
     rel="${f#"$root"/}"
+    if ! ftype="$(file -b -- "$f")"; then
+      die "check: file could not read $rel; refusing to skip it"
+    fi
+    grep -q 'ELF' <<<"$ftype" || continue
+    status=0
+    out="$(readelf --version-info "$f" 2>"$errfile")" || status=$?
+    err_text="$(cat -- "$errfile")"
+    if [[ "$status" -ne 0 ]]; then
+      die "check: readelf --version-info failed on $rel (exit $status): ${err_text:-no stderr}; refusing to certify it"
+    fi
+    if [[ -n "$err_text" ]]; then
+      die "check: readelf --version-info reported an error on $rel: $err_text"
+    fi
+    printf '%s\n' "$out" > "$vfile"
+    count=$((count + 1))
     if ! glibc_sweep_text "$vfile" "$glibc_ceiling"; then
       die "check: $rel requires $GLIBC_SWEEP_TOO_NEW; the ceiling is GLIBC_$glibc_ceiling"
     fi
@@ -129,24 +142,41 @@ check_artifact() {
   local base
   base="$(basename -- "$artifact")"
 
+  selftest
+
   [[ -e "$artifact" ]] || die "check: path does not exist: $artifact"
   [[ ! -L "$artifact" ]] || die "check: path is a symlink, not the artifact itself: $artifact"
   [[ -f "$artifact" ]] || die "check: path is not a regular file: $artifact"
   [[ -x "$artifact" ]] || die "check: path is not executable: $artifact"
   [[ "$base" == *.AppImage ]] || die "check: not an AppImage: $artifact (the name must end .AppImage)"
 
-  local artifact_abs size size_mib file_out needed needed_list
+  local artifact_abs size size_mib file_out needed needed_list work
   artifact_abs="$(realpath -m -- "$artifact")"
   size="$(stat -c %s -- "$artifact_abs")"
   size_mib="$(awk -v b="$size" 'BEGIN { printf "%.1f", b / 1048576 }')"
 
-  file_out="$(file -b -- "$artifact_abs")"
+  work="$(mktemp -d "${TMPDIR:-/tmp}/heic-check.XXXXXX")"
+  check_tmp=$work
+
+  if ! file_out="$(file -b -- "$artifact_abs")"; then
+    die "check: file could not read $base"
+  fi
   grep -q 'ELF 64-bit' <<<"$file_out" || die "check: $base is not a 64-bit ELF: $file_out"
   grep -q 'x86-64' <<<"$file_out" || die "check: $base is not x86-64: $file_out"
   grep -qi 'pie executable' <<<"$file_out" || die "check: $base is not a PIE executable: $file_out"
   echo "check: file: $file_out"
 
-  needed="$(readelf -d -- "$artifact_abs" 2>/dev/null | awk -F'[][]' '/\(NEEDED\)/ { print $2 }')" || true
+  local dyn_out dyn_err dyn_status
+  dyn_status=0
+  dyn_out="$(readelf -d -- "$artifact_abs" 2>"$work/readelf-d.err")" || dyn_status=$?
+  dyn_err="$(cat -- "$work/readelf-d.err")"
+  if [[ "$dyn_status" -ne 0 ]]; then
+    die "check: readelf -d failed on $base (exit $dyn_status): ${dyn_err:-no stderr}; cannot tell an empty NEEDED list from an unreadable dynamic section"
+  fi
+  if [[ -n "$dyn_err" ]]; then
+    die "check: readelf -d reported an error on $base: $dyn_err"
+  fi
+  needed="$(awk -F'[][]' '/\(NEEDED\)/ { print $2 }' <<<"$dyn_out")"
   if [[ -n "$needed" ]]; then
     needed_list="$(tr '\n' ' ' <<<"$needed" | sed 's/ *$//')"
     echo "check: needed: $needed_list"
@@ -178,10 +208,6 @@ check_artifact() {
   [[ -n "$version" ]] || die "check: cannot read the [package] version from src-tauri/Cargo.toml"
   [[ "$base" == *"$version"* ]] || die "check: $base does not contain the Cargo.toml package version $version"
   echo "check: version: $base contains $version"
-
-  local work
-  work="$(mktemp -d "${TMPDIR:-/tmp}/heic-check.XXXXXX")"
-  check_tmp=$work
 
   if ! ( cd "$work" && "$artifact_abs" --appimage-extract ) >"$work/extract.log" 2>&1; then
     tail -n 20 "$work/extract.log" >&2 || true
@@ -239,24 +265,26 @@ check_artifact() {
   echo "check: PASS (artifact: $artifact_abs)"
 }
 
-case "${1-}" in
-  --selftest)
-    [[ "$#" -eq 1 ]] || die "selftest: takes no other arguments"
-    selftest
-    ;;
-  -h | --help)
-    usage
-    exit 0
-    ;;
-  "")
-    usage >&2
-    exit 2
-    ;;
-  -*)
-    die "check: unknown option: $1"
-    ;;
-  *)
-    [[ "$#" -eq 1 ]] || die "check: expected exactly one artifact path"
-    check_artifact "$1"
-    ;;
-esac
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  case "${1-}" in
+    --selftest)
+      [[ "$#" -eq 1 ]] || die "selftest: takes no other arguments"
+      selftest
+      ;;
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    "")
+      usage >&2
+      exit 2
+      ;;
+    -*)
+      die "check: unknown option: $1"
+      ;;
+    *)
+      [[ "$#" -eq 1 ]] || die "check: expected exactly one artifact path"
+      check_artifact "$1"
+      ;;
+  esac
+fi
