@@ -16,7 +16,8 @@ Subcommands:
             and needs about 8 GiB free; point it at a disk-backed path when the default is a small
             tmpfs. Refuses to run when HEIF_BINARIES_DIR or CARGO_TARGET_DIR is set, because either
             one changes which codec bytes and which build tree a PASS would describe
-  package   Build the distributable AppImage from HEAD inside the pinned image, then check it.
+  package   Build the distributable AppImage from HEAD inside the pinned image, check it, then
+            launch it as uid 1000 in the clean desktop image and wait for its window.
             Not part of `all`. Needs a container engine (HIC_CONTAINER_ENGINE, default docker,
             else podman) and git, tar, sha256sum, file, readelf. CI_PACKAGE_DIR picks the workspace
             and needs about 12 GiB free; it must be outside the repository. Refuses a dirty tree:
@@ -127,6 +128,10 @@ package() {
   [[ -x scripts/appimage/check.sh ]] || die "package gate: scripts/appimage/check.sh is missing or not executable; refusing to certify the artifact unchecked"
   echo "==> AppImage artifact checks"
   scripts/appimage/check.sh "$artifact"
+
+  [[ -x scripts/appimage/clean-run.sh ]] || die "package gate: scripts/appimage/clean-run.sh is missing or not executable; refusing to certify the artifact unlaunched"
+  echo "==> Clean-box launch"
+  scripts/appimage/clean-run.sh "$artifact"
   echo "package gate: PASS (artifact: $artifact)"
 }
 
