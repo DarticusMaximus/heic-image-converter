@@ -28,15 +28,19 @@ accounts, no cloud, no telemetry.
   recursively and the folder structure is mirrored on output.
 - **Quality in plain language**: Smallest, Balanced, High, Maximum. The codec
   number is an implementation detail; you pick the trade-off.
-- **Honest size estimates**: the app actually encodes a few of *your* images at
-  the chosen settings and extrapolates by pixel count. Shown before you commit,
-  with the exact size after.
+- **Honest size estimates**: the app actually encodes up to six of *your*
+  images — one per stratum of format, source size, and resize — and applies a
+  stratified output/input byte ratio to every item, summing the per-file
+  estimates into the headline total. Shown before you commit, with the exact
+  size after.
 - Optional **resize** (longest edge), preserve-subfolders output, and safe
   naming — it never silently clobbers an existing file.
 - **EXIF orientation is respected**, so portrait phone photos don't come out
   sideways.
-- **Verified on Linux** — one machine, one dated run (2026-11-18), recorded in
-  [docs/BEHAVIOR.md](docs/BEHAVIOR.md); not a general Linux guarantee. Same
+- **Verified on Linux** — one machine, dated runs recorded in
+  [docs/BEHAVIOR.md](docs/BEHAVIOR.md) and `docs/verification/`: the 2026-11-18
+  baseline, the 2026-11-24/25 scale and estimate runs, and the 2026-12-04
+  picker and single-instance observations. Not a general Linux guarantee. Same
   Rust pipeline, no ImageMagick, no Homebrew, no "install these 4 codecs
   first". Windows and macOS builds are configured but have never been run —
   stages 05 and 06 own those platforms.
@@ -51,9 +55,10 @@ wrap the result in a PKGBUILD.
 
 ## Build from source
 
-Prerequisites: [Rust](https://rustup.rs), Node 20+, and the
-[Tauri v2 system dependencies](https://v2.tauri.app/start/prerequisites/) for
-your platform (on Arch: `webkit2gtk-4.1 libsoup3 gtk3 librsvg`).
+Prerequisites: [Rust](https://rustup.rs), Node 20.19+ or 22.12+ (Vite 8's
+engine range), and the [Tauri v2 system
+dependencies](https://v2.tauri.app/start/prerequisites/) for your platform (on
+Arch: `webkit2gtk-4.1 libsoup3 gtk3 librsvg`).
 
 ```bash
 npm install
@@ -97,8 +102,13 @@ React + TypeScript (Vite)  ──invoke──▶  Rust / Tauri commands
 - `src-tauri/src/convert.rs` resizes, encodes, picks a collision-free output
   path, and reports progress per file over a Tauri event. PNG output is always
   8-bit, so a 10-bit HEIC does not silently double its file size.
-- `src-tauri/src/estimate.rs` sample-encodes up to three images and returns
-  bytes-per-pixel for the UI's estimate.
+- `src-tauri/src/estimate.rs` sample-encodes at most six images — one per
+  stratum of format, source size class, and resize state — and applies a
+  stratified output/input byte ratio; each item's estimate is summed into the
+  batch total.
+- Settings persist in a human-readable `settings.json` in the platform config
+  directory; [Behavior](docs/BEHAVIOR.md#2-choose-output-settings) lists the
+  exact paths for Linux, macOS, and Windows.
 - Conversion runs on a bounded thread pool sized per output format; HEIC gets
   fewer workers because x265 already uses every core. Dimensions are probed in
   parallel during a scan.
@@ -117,8 +127,8 @@ The [docs](docs/) folder is the project's review trail:
   vendored wrapper and codec archive, the unsafe sites, and the accepted risks.
 - [HEIC upgrade runbook](docs/UPGRADE-HEIC.md) — when and how to bump the
   wrapper and codec archive, with rollback.
-- [SSC handoff](docs/SSC-HANDOFF.md) — briefing for converting this prototype
-  into an SSC project (`ssc-plan` brownfield adoption).
+- [SSC handoff](docs/SSC-HANDOFF.md) — the historical pre-SSC briefing; the
+  live map is `.ssc/BASELINE.md` and `.ssc/Plan.md`.
 
 ## Privacy
 
@@ -126,8 +136,10 @@ All processing is local. The app ships with a Content Security Policy that
 permits its own assets plus the Vite dev origins (`ws://localhost:1420` and
 `http://localhost:1420`) used for hot reload — a recorded defect owned by
 stage 04. No runtime network capture has been performed; the capture and the
-policy tightening are deferred to stage 04. It deliberately does **not** copy
-EXIF metadata (including GPS location) to the output.
+policy tightening are deferred to stage 04. It never copies GPS location or any
+metadata other than the capture date and colour profile: JPEG and PNG output
+keep those two, while HEIC output keeps neither. Original images are never
+modified.
 
 ## License
 

@@ -26,3 +26,10 @@ export const cancelConversion = () => invoke<void>("cancel_conversion");
 export const revealPath = (path: string) => invoke<void>("reveal_path", { path });
 
 export const startupPaths = () => invoke<string[]>("startup_paths");
+
+export const takePendingPaths = () => invoke<string[]>("take_pending_paths");
+
+export const loadSettingsFile = () => invoke<string | null>("load_settings_file");
+
+export const saveSettingsFile = (contents: string) =>
+  invoke<void>("save_settings_file", { contents });

@@ -1,0 +1,292 @@
+//! Durable settings file bytes. JSON semantics — parsing, validation, and
+//! defaults — live in `src/settings.ts`; this module only moves text.
+
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use tauri::Manager;
+
+/// File name of the settings document inside the app config directory.
+pub(crate) const SETTINGS_FILE: &str = "settings.json";
+
+/// How many differently named temps we are willing to try when the preferred
+/// `<pid>` name is occupied. A recycled PID leaves at most one stale file per
+/// crash, so a handful of attempts covers any realistic config directory while
+/// still failing fast instead of spinning on an unusable one.
+const MAX_TEMP_ATTEMPTS: u32 = 64;
+
+/// Temp file for one write attempt: the first is the historical
+/// `settings.json.<pid>.tmp`; later attempts add an index so a stale file from
+/// a recycled PID is left untouched and the save still succeeds.
+fn temp_path(path: &Path, attempt: u32) -> PathBuf {
+    let pid = std::process::id();
+    path.with_file_name(if attempt == 0 {
+        format!("{SETTINGS_FILE}.{pid}.tmp")
+    } else {
+        format!("{SETTINGS_FILE}.{pid}.{attempt}.tmp")
+    })
+}
+
+/// Creates the temp file exclusively and writes `contents` into it.
+///
+/// `create_new(true)` is `O_CREAT | O_EXCL`, which refuses to follow or reuse
+/// anything already at the path (including a planted symlink), so a predictable
+/// temp name cannot redirect this write. On Unix the file is created `0600`,
+/// owner-only regardless of umask. Windows has no `mode`; exclusive creation
+/// there still blocks reusing a pre-planted reparse point, and the file
+/// inherits the config directory's ACL — normally the user's own profile.
+fn write_temp(temp: &Path, contents: &str) -> std::io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(temp)?;
+    if let Err(err) = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(temp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub(crate) fn settings_path<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+) -> Result<PathBuf, String> {
+    app.path()
+        .app_config_dir()
+        .map(|dir| dir.join(SETTINGS_FILE))
+        .map_err(|err| err.to_string())
+}
+
+/// Reads the settings text, or `None` when the file does not exist yet. Any
+/// other I/O error is returned so the caller can decide what to do.
+pub(crate) fn read_settings(path: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(contents) => Ok(Some(contents)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Publishes `contents` atomically: a per-process temp file in the same
+/// directory is renamed over the target, so a reader sees the old file or the
+/// whole new one, never a half-written document.
+///
+/// The temp is created exclusively; if this process's preferred name is already
+/// taken (a stale temp from a recycled PID, or a concurrent save) we try the
+/// next indexed name rather than truncating or deleting a file we cannot prove
+/// is ours. Every temp this call creates is removed on both the success and
+/// failure paths — after `rename` it no longer exists, and a failed write or
+/// rename cleans up explicitly.
+pub(crate) fn write_settings(path: &Path, contents: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut last_conflict = None;
+    for attempt in 0..MAX_TEMP_ATTEMPTS {
+        let temp = temp_path(path, attempt);
+        match write_temp(&temp, contents) {
+            Ok(()) => {
+                let renamed = std::fs::rename(&temp, path);
+                let _ = std::fs::remove_file(&temp);
+                return renamed;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_conflict = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_conflict.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "no free settings temp file name",
+        )
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_returns_none_for_a_missing_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(SETTINGS_FILE);
+
+        assert_eq!(read_settings(&path).expect("read"), None);
+    }
+
+    #[test]
+    fn read_returns_the_stored_text() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(SETTINGS_FILE);
+        let stored = "{\n  \"format\": \"jpeg\"\n}\n";
+        std::fs::write(&path, stored).expect("seed");
+
+        assert_eq!(read_settings(&path).expect("read").as_deref(), Some(stored));
+    }
+
+    #[test]
+    fn save_creates_the_config_directory() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("nested").join("config").join(SETTINGS_FILE);
+
+        write_settings(&path, "stored").expect("write");
+
+        assert_eq!(std::fs::read_to_string(&path).expect("read back"), "stored");
+    }
+
+    #[test]
+    fn save_replaces_the_file_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(SETTINGS_FILE);
+
+        write_settings(&path, "first").expect("first write");
+        write_settings(&path, "second").expect("second write");
+
+        assert_eq!(std::fs::read_to_string(&path).expect("read back"), "second");
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn save_survives_a_stale_temp_from_a_recycled_pid() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(SETTINGS_FILE);
+        let stale = temp_path(&path, 0);
+        std::fs::write(&stale, "stale").expect("seed stale temp");
+
+        write_settings(&path, "stored").expect("write");
+
+        assert_eq!(std::fs::read_to_string(&path).expect("read back"), "stored");
+        assert_eq!(
+            std::fs::read_to_string(&stale).expect("stale temp"),
+            "stale",
+            "a temp file this process did not create must not be clobbered"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_does_not_follow_a_pre_planted_temp_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(SETTINGS_FILE);
+        let sentinel = dir.path().join("sentinel");
+        std::fs::write(&sentinel, "sentinel").expect("seed sentinel");
+        symlink(&sentinel, temp_path(&path, 0)).expect("plant symlink");
+
+        write_settings(&path, "stored").expect("write");
+
+        assert_eq!(std::fs::read_to_string(&path).expect("read back"), "stored");
+        assert_eq!(
+            std::fs::read_to_string(&sentinel).expect("sentinel"),
+            "sentinel",
+            "a pre-planted temp symlink must not redirect the write"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_creates_the_file_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(SETTINGS_FILE);
+
+        write_settings(&path, "stored").expect("write");
+
+        let mode = std::fs::metadata(&path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "settings file mode {mode:o}");
+    }
+
+    #[test]
+    fn save_reports_an_io_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, "not a directory").expect("seed blocker");
+        let path = blocker.join(SETTINGS_FILE);
+
+        assert!(write_settings(&path, "stored").is_err());
+    }
+
+    /// The bundle identifier is the directory segment, never the product name.
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    fn assert_settings_location(path: &Path, base: &Path) {
+        assert_eq!(
+            path,
+            base.join("io.darticus.heicconverter").join(SETTINGS_FILE)
+        );
+        assert_eq!(
+            path.parent()
+                .and_then(|parent| parent.file_name())
+                .and_then(|name| name.to_str()),
+            Some("io.darticus.heicconverter")
+        );
+        assert!(
+            !path.to_string_lossy().contains("HEIC Image Converter"),
+            "path used the product name: {}",
+            path.display()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn settings_file_lives_beneath_the_xdg_config_directory() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::generate_context!())
+            .expect("mock app");
+        let path = settings_path(app.handle()).expect("settings path");
+
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .unwrap_or_else(|| {
+                PathBuf::from(std::env::var_os("HOME").expect("HOME")).join(".config")
+            });
+        assert_settings_location(&path, &base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn settings_file_lives_beneath_the_appdata_directory() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::generate_context!())
+            .expect("mock app");
+        let path = settings_path(app.handle()).expect("settings path");
+
+        let base = PathBuf::from(std::env::var_os("APPDATA").expect("APPDATA"));
+        assert_settings_location(&path, &base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn settings_file_lives_beneath_application_support() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::generate_context!())
+            .expect("mock app");
+        let path = settings_path(app.handle()).expect("settings path");
+
+        let base = PathBuf::from(std::env::var_os("HOME").expect("HOME"))
+            .join("Library")
+            .join("Application Support");
+        assert_settings_location(&path, &base);
+    }
+}

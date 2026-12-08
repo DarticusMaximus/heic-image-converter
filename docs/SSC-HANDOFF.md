@@ -1,9 +1,12 @@
 # SSC handoff
 
-> This project was built first and needs to be retrofitted into SSC. This
-> document is the bridge: it tells a fresh session what exists, what is proven,
-> what is assumed, and how to turn it into `.ssc/` artifacts without losing the
-> working code or the original intent.
+> **Status: historical snapshot, refreshed 2026-12-04.** This file records the
+> pre-SSC briefing from the prototype's first handoff. The project now has a
+> local `.ssc/` tree (stages 00–03; it is git-ignored but present), so the live
+> map is `.ssc/BASELINE.md`, `.ssc/Plan.md`, and the stage/feature files. The
+> current user-facing state is [`README.md`](../README.md) and
+> [`docs/BEHAVIOR.md`](BEHAVIOR.md). Keep the rest of this document as the
+> origin story; where a claim below is marked historical, the live file wins.
 >
 > **This file is not an SSC artifact.** Do not paste it into `.ssc/` verbatim.
 > Treat it as review input and let `ssc-plan` / `ssc-spec` produce the real
@@ -13,22 +16,26 @@
 
 ## State of play
 
-- The app is a **working prototype** (implementation commit `3077fb1`; this
-  documentation follows in a separate commit) with no `.ssc/` directory.
-- The SSC entry point is **`ssc-plan` in brownfield/adopt mode**, followed by
-  `ssc-spec` per feature.
-- The code is real and mostly exercised; the *process* is what is missing.
-- The largest risk is treating the prototype's behavior as requirements without
+- The app is a **working, SSC-tracked product**. Stages 00–03 are planned and
+  stage 03 (the staff-facing app plus two hardening passes) is implemented. The
+  live map is `.ssc/BASELINE.md` and `.ssc/Plan.md`; current state is in
+  `.ssc/ssc-state.json`.
+- This document dates from the first handoff (implementation commit `3077fb1`,
+  documentation the following commit, 2026-11-18/20). It is kept as the origin
+  story, not as the current plan.
+- The code is real and exercised; the remaining gaps are platform runtime,
+  packaging, and screen-reader work owned by later stages.
+- The largest risk is still treating a prototype habit as a requirement without
   challenging it.
 
 ### Suggested session prompt
 
-> Read `docs/SSC-HANDOFF.md`, `docs/ARCHITECTURE.md`, `docs/BEHAVIOR.md`,
-> `docs/DECISIONS.md`, and `docs/BUILD.md`. Run `ssc-plan` for brownfield
-> adoption: no `.ssc/` exists yet. Verify the claims in these docs (run the
-> tests, inspect the code) before treating anything as baseline. Keep the
-> product's core constraints — fully offline, no uploads, safe file handling,
-> simple quality controls — and be critical of the rest.
+> Read `.ssc/BASELINE.md`, `.ssc/Plan.md`, `docs/BEHAVIOR.md`,
+> `docs/DECISIONS.md`, and `docs/BUILD.md`; run `ssc-status` to see where the
+> tree stands. Verify the claims in these docs (run the tests, inspect the
+> code) before treating anything as baseline. Keep the product's core
+> constraints — fully offline, no uploads, safe file handling, simple quality
+> controls — and be critical of the rest.
 
 ### Suggested reading order
 
@@ -41,13 +48,19 @@
 ### Verify before you trust
 
 ```bash
-cd src-tauri && cargo test        # 13 tests, no network needed after first build
+cd src-tauri && cargo test        # 286 passed, 5 ignored
+npm test                          # 153 tests, 6 files
 npm run build                     # typecheck + frontend bundle
 npm run tauri build               # real installers (slow, LTO)
 ```
 
 Then check the **Not run** rows in `BEHAVIOR.md`'s verification matrix. Those
 are honest gaps, not claims of failure.
+
+On Linux the native picker is the desktop's XDG-portal dialog (D23): install a
+portal backend for the desktop plus `zenity` before exercising M1, or the picker
+cancels silently. The single-instance handoff (D22) uses DBus on Linux; a
+Flatpak build must grant `io.darticus.heicconverter.SingleInstance`.
 
 ---
 
@@ -96,6 +109,10 @@ library management, print layout.
 
 ## Seeds for `BASELINE.md` (brownfield territory map)
 
+Superseded by `.ssc/BASELINE.md`, which is the live dossier. This section is
+kept as the original proposal; the facts below were refreshed on 2026-12-04
+where the live file changed.
+
 ### Shape
 
 Tauri v2 desktop app: React/TS frontend, Rust backend, all image work in Rust.
@@ -115,11 +132,14 @@ optional longest-edge resize.
 ### What is unproven
 
 - Windows and macOS runtime behavior.
-- Drag-and-drop, cancellation, corrupt inputs, permission errors.
-- Batches beyond a handful of images; performance characteristics.
-- Multi-image HEIC, animated GIF, 16-bit TIFF specifics.
-- Anything requiring a screen reader or keyboard-only navigation.
-- Installer semantics (sidebar links, file associations, upgrades).
+- OS drag-and-drop, permission-denied inputs, and installer semantics
+  (sidebar links, file associations, upgrades).
+- Screen-reader navigation; keyboard-only navigation is covered by the
+  rendered suite.
+- HEIC output and non-reference hardware in the scale bar.
+
+(The multi-frame rule, corrupt-input handling, and cancellation are settled by
+features 02/03 and asserted by the suite.)
 
 ### Sacred (do not break without an explicit product decision)
 
@@ -129,14 +149,16 @@ optional longest-edge resize.
    target.
 4. **Plain-language quality.** No raw codec numbers in the primary UI.
 5. **One obvious path**: add → format → convert.
-6. **No metadata leaks.** If metadata preservation is ever added, it must be
-   opt-in and must default to dropping GPS.
+6. **No metadata leaks.** The settled policy (D8 update, 2026-11-30) keeps the
+   capture date and source colour profile and drops GPS and everything else;
+   HEIC output carries neither.
 
 ### Changeable (expect to refactor)
 
-- The hand-rolled CSS and component structure; there are no frontend tests.
+- The hand-rolled CSS and component structure; the staff path now has rendered
+  tests, the visual design does not.
 - The specific quality→codec mapping.
-- Settings storage (localStorage vs config file).
+- Settings storage — settled by D19: a human-readable file under the app config directory.
 - Window chrome, layout, empty-state copy, branding.
 - The `heif-rs` dependency, if a better-maintained option appears.
 - The single-image-per-HEIC behavior.
@@ -152,27 +174,32 @@ the baseline is specified and verified.
 
 | Risk | Severity | Notes |
 |---|---|---|
-| `heif-rs` is a young single-maintainer crate with a date-based version and a build-time download | High | Pin it, vendor the archive for offline builds, watch for abandonment |
+| `heif-rs` is a young single-maintainer crate with a date-based version and a hash-pinned codec archive | High | Pinned and vendored; four archives are committed and the other four fetch on first use for their target, all checksum-verified by the stage-01 trust gate |
 | GPL obligation from x265 | Medium | Intentional; affects distribution and store plans |
 | Windows/macOS untested | High | CI builds it; nobody has run it |
-| No frontend tests, UI state is intricate | Medium | Many interacting effects; refactor under specs |
-| Large-batch behavior unmeasured | Medium | Estimator cost, memory, thread oversubscription with x265 |
-| Metadata policy is implicit | Medium | Needs a product decision, not just a default |
-| Settings live in webview storage | Low | Hard to support, lost with identifier changes |
-| No single-instance handling | Low | Two launches can convert concurrently |
+| UI state is intricate; the rendered suite covers the staff path | Medium | Rendered tests exist now; keep them current as the window changes |
+| Large-batch behavior measured only on the reference machine | Medium | 2026-11-25: 1,000 images in 193.1 s, 581.4 MiB peak; other hardware is unmeasured |
+| Metadata policy | — | Settled 2026-11-30 (D8 update): keep the capture date and colour profile, drop GPS and everything else |
+| Settings storage — resolved by D19: human-readable config file under the app config dir | — | Never lost to an identifier change without an intentional migration |
+| Second launch — resolved by D22: the single-instance plugin hands its files to the running window and exits | — | One process; idle launches adopt paths, a launch during a conversion gets the busy notice. The Flatpak DBus name and packaging are stage 04 |
 
 ### Test coverage
 
-13 Rust tests, concentrated on the conversion core and path planning. Zero
-frontend tests. Manual verification was screenshot- and keyboard-driven on Linux
-only. Coverage is good where data loss is possible, thin everywhere else.
+286 Rust tests, concentrated on the conversion core, path planning, scanning,
+settings, the metadata policy, the trust gate, and the single-instance helpers.
+153 frontend tests across 6 files, including a rendered staff path. Manual
+verification was screenshot- and keyboard-driven on Linux only, with dated runs
+under `docs/verification/` (2026-11-18 baseline, 2026-11-24/25 scale and
+estimate, 2026-12-04 picker/single-instance). Coverage is strongest where data
+loss is possible, thin elsewhere.
 
 ---
 
 ## Suggested stage decomposition
 
-Do not copy this blindly. It is a starting point that respects the existing
-code instead of pretending the project is greenfield.
+Historical: this was the pre-adoption proposal. The adopted plan is
+`.ssc/Plan.md`; read it first and treat the text below as the reasoning behind
+it, not as the current stage list.
 
 ### Stage 00 — Adopt and prove the prototype
 
@@ -203,9 +230,10 @@ Candidate features:
 
 4. **`feature-04-desktop-integration`**
    Intent: the app behaves like a desktop app, not a demo.
-   Tasks: decide and implement single-instance behavior; `.desktop` file with
-   MIME associations; "Open with" end-to-end; verify native dialogs and reveal
-   on all platforms.
+   Tasks: decide and implement single-instance behavior (settled by D22: the
+   plugin hands a second launch to the running window and exits); `.desktop`
+   file with MIME associations; "Open with" end-to-end; verify native dialogs
+   and reveal on all platforms.
 
 ### Stage 01 — Product completeness
 
@@ -263,8 +291,8 @@ Ask these; the answers change the stage map.
 1. **Platform priority.** Is Windows a day-one target, or is Linux enough while
    the design settles? This decides whether Stage 00 includes Windows smoke
    tests or a separate platform stage.
-2. **Metadata.** Feature or non-goal? If feature, opt-in or default-on (with
-   GPS stripped)?
+2. **Metadata.** ~~Feature or non-goal?~~ Resolved 2026-11-30: keep the capture
+   date and colour profile, drop GPS and everything else (D8 update).
 3. **HEIC output.** Keep it knowing the app is GPL, or drop it for a permissive
    license? The answer changes packaging and distribution plans.
 4. **Scale.** What is the realistic largest batch — a camera roll (5k) or a
@@ -282,7 +310,8 @@ Do not ask all five in one turn; pick the two that block planning.
 
 **Process**
 
-- [ ] Confirm no `.ssc/` exists; run `ssc-plan` adopt path.
+- [ ] Read `.ssc/ssc-state.json` and `.ssc/Plan.md`; confirm the current stage
+      and feature before planning anything new.
 - [ ] Confirm the PM's actual goals, not just the prototype's behavior.
 - [ ] Decide whether existing features are retro-specified or treated as
       unverified baseline.
@@ -325,12 +354,17 @@ Do not ask all five in one turn; pick the two that block planning.
 
 ## Known deviations to fold into specs
 
-- Settings live in webview localStorage, not a config file.
-- `README.md` links to a GitHub releases URL that does not exist yet.
-- The release workflow creates *draft* releases and is untested in this repo.
-- The app has no single-instance guard.
+- Settings live in a human-readable config file (D19), not the webview profile.
+- No release has been published: the release workflow creates *draft* releases
+  and has not been exercised end-to-end, and `README.md` says so rather than
+  linking a releases URL.
+- A second launch is handed to the running window by the single-instance
+  plugin (D22); it never starts a second process and its files are adopted. The
+  window raise is denied by the Wayland compositor (7 of 8 measured launches on
+  2026-12-08) and is stage 04 feature 2. The Flatpak DBus name
+  `io.darticus.heicconverter.SingleInstance` and the portal runtime prerequisite
+  are stage 04 packaging work.
 - The AppImage is ~105 MB; packaging has not been optimized.
 - The UI was only reviewed at two window sizes on one compositor.
-- Documentation claims in `README.md` should be re-checked against
-  `BEHAVIOR.md` (especially "runs on Windows/macOS", which is a CI build claim,
-  not a runtime test).
+- Documentation claims in `README.md` are checked against `BEHAVIOR.md`; the
+  Windows/macOS text is a CI build claim, never a runtime test.

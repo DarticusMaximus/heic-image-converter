@@ -26,6 +26,9 @@ dist-ssr
 # Rust build output
 src-tauri/target
 
+# Vitest run cache
+.vitest/
+
 # Local screenshots
 /tmp
 

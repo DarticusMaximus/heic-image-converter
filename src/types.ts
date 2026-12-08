@@ -70,12 +70,27 @@ export interface SampleEstimate {
   height: number;
 }
 
+export interface ItemEstimate {
+  path: string;
+  estimatedBytes: number;
+}
+
 export interface EstimateResult {
   bytesPerPixel: number;
   estimatedTotalBytes: number;
   totalPixels: number;
   sampled: number;
   samples: SampleEstimate[];
+  items: ItemEstimate[];
+}
+
+/**
+ * An estimator result plus the input key it was computed for. Frontend-only:
+ * the IPC payload stays a bare `EstimateResult`.
+ */
+export interface KeyedEstimate {
+  key: string;
+  result: EstimateResult;
 }
 
 export interface FileItem extends SourceFile {
@@ -96,4 +111,13 @@ export interface Summary {
   outputBytes: number;
   inputBytes: number;
   firstOutput: string | null;
+}
+
+export type Phase = "idle" | "reading" | "estimating" | "converting" | "finished";
+
+export interface Notice {
+  kind: "info" | "warn" | "error";
+  text: string;
+  advice?: string;
+  detail?: string;
 }

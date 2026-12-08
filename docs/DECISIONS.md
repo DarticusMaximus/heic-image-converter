@@ -154,10 +154,11 @@ settings, compute bytes-per-pixel, extrapolate over the batch's target pixel
 count. Show `≈`, state how many images were sampled, and compare to the input
 total. Reconcile with exact numbers after conversion.
 
-**Consequences.** Costs 1–3 seconds on settings changes (debounced, cancellable
-by sequence number). Accuracy is good for JPEG/HEIC photo mixes, weaker for
-PNG where content dominates size. Sampling 3 spread images avoids estimating
-from near-identical files.
+**Consequences.** Costs 1–3 seconds on settings changes (debounced; a newer
+request supersedes an older one, which stops at its next sample encode, and a
+result is shown only for the input set it was computed for). Accuracy is good
+for JPEG/HEIC photo mixes, weaker for PNG where content dominates size. Sampling
+3 spread images avoids estimating from near-identical files.
 
 **Alternatives.** A table (instant, unreliable), a dry-run of every file (too
 slow for hundreds of images), no estimate (fails the requirement).
@@ -165,6 +166,81 @@ slow for hundreds of images), no estimate (fails the requirement).
 **Revisit if.** Estimating becomes a perceived performance problem on large
 batches — a hybrid (sample plus cheap content heuristic) or a target-size mode
 may fit better.
+
+**Revision 2026-11-24.** The single global bytes-per-pixel extrapolation above
+is superseded. A positional 3-sample global BPP missed a realistic 13-file mix
+by up to 70–88% in a prototype, because the samples rarely represent the strata
+that dominate the total. The shipped model is a **stratified output/input byte
+ratio**:
+
+- An item's stratum is input kind × source-pixel size class (fixed absolute
+  thresholds: <500k, <2M, <5M, <10M, ≥10M) × whether the resize cap actually
+  shrinks it. Source size carries content information for free, and the cap
+  flag keeps a squeezed 12 MP photo from sharing a ratio with a native 1920 px
+  image.
+- Strata are ordered by total source input bytes, ties by `(kind, size,
+  capped)`; each contributes at most one accepted sample, starting at the
+  median candidate within the stratum and wrapping on failure. The walk stops
+  after **6 accepted samples** (`MAX_SAMPLES = 6`), and each eligible item is
+  statted exactly once.
+- An unsampled item uses the capped or uncapped pool ratio by its own cap flag,
+  then the global sample ratio; measured bytes-per-output-pixel is the
+  fallback for zero-byte inputs. The estimator still encodes real samples at
+  the chosen settings, so the original "measure, do not guess" decision holds.
+- **Rows are the estimator's own per-item predictions and sum exactly to the
+  headline total.** The total is the integer sum of the per-item estimates,
+  never a re-multiplied batch average, so a row cannot disagree with the card
+  above it.
+- **Accuracy bars.** 20% (`|estimate − actual| / actual`) applies to both the
+  mixed batch and single-format batches (all-JPEG, all-HEIC). 30% applies when
+  at least 75% of source pixels come from PNG input, which covers 8-bit PNG
+  with or without alpha; 16-bit PNG is outside the bar's evidence because the
+  corpus's only 16-bit PNG is a 40×30 depth fixture. Measured worst cases on
+  the 13-file mixed corpus are 5.16% mixed, 14.41% JPEG-only, 6.64% HEIC-only,
+  and 0.18% on a 90.68%-PNG batch.
+- **Per-row deviation is reported, not asserted (2026-11-25).** The harness
+  prints every accuracy configuration's worst row — path, estimate, actual,
+  `|estimate − actual| / actual` — plus its judged and un-estimated row counts;
+  only the batch total is held to a bar. Feature 05's Intent promised "every
+  row and the batch total", and the stage-02 review (`N1-20261125`) asked for
+  that row bar. It was measured and is unreachable at this model: eight strata
+  share six sample slots, so at least two strata always fall back to the pooled
+  ratio, and rows inside a sampled stratum inherit one ratio while their
+  content differs. On the committed corpus 24 of 24 mixed configurations
+  exceeded a 35% row bar, the worst row was 105.88% (`mix-04-wide.heic`), and
+  47 of 48 pooled-fallback measurements were 35–89% off. Bounding a row means
+  encoding that row — the per-file dry run already rejected above, which would
+  double a 1,000-image batch. PM decision (Plan decision log, 2026-11-25): rows
+  are reported, not bounded; the row clause of feature 05's Intent is
+  superseded for stage 02. The 20%/30% total bar is unchanged.
+- **Estimate lifecycle (2026-11-25, `U1`/`P2`).** A result is stored with the
+  input key it was computed for — queue identity (path, dimensions, input bytes)
+  plus output format, quality, and resize cap — and the card renders it only
+  when that key matches the current one; otherwise it shows the loading state
+  and is marked `aria-busy`. The request sequence is bumped on every input-set
+  change, including Clear all, so a job that finishes after the queue empties
+  cannot repopulate it. On the Rust side a generation counter in shared state
+  gives each `estimate_size` invocation its number, and a newer invocation
+  supersedes older ones: the sampling walk checks the token before every sample
+  encode and stops at the next boundary. A superseded job still returns the
+  ordinary result (or the ordinary no-sample error when it stopped before its
+  first encode), which the frontend drops by key; no IPC field or error variant
+  was added. Measured on the mixed batch at a 1920 px cap on an idle 8-core
+  machine: one request is 7.83 s in the debug test build and 0.28 s in release
+  (6 samples). Two overlapping requests in the pre-fix shape both completed
+  (12 sample encodes); the newest finished 0.27 s later than alone in debug
+  (+0.00 s in release) while the superseded one kept running. With the
+  cooperative stop the older walk spent 1 sample and 0.16 s (debug) / 0.06 s
+  (release), and the newest matched its alone time. `cargo test --locked
+  estimate_overlap_cost -- --ignored --nocapture` reproduces the measurement in
+  either profile (`--release` is the shipped build).
+
+**Revision consequences.** A settings change now costs up to six sample
+encodes, measured at 1.8–3.4 s uncapped and 7.5–9.1 s at a 1920 px cap on the
+debug test build (13-file batch, 12 configurations). Cost is bounded by the
+6-sample cap rather than batch length, apart from one stat per item. The
+per-file payload (`items`) replaces frontend pixel math. Feature 06 owns
+whether that cost fits the 1,000-image budget.
 
 ---
 
@@ -192,6 +268,8 @@ kept apart.
 
 ## D8 — Strip metadata
 
+> **Superseded by Update 2026-11-30.**
+
 **Context.** EXIF contains GPS. The product's pitch is privacy. Preserving EXIF
 correctly across formats (and HEIC's container model) is real work.
 
@@ -207,6 +285,22 @@ technical limitation, and should be an explicit toggle eventually.
 except GPS (better default for pros, more implementation work).
 
 **Revisit if.** The target audience includes photographers/archivists.
+
+**Update 2026-11-30.** The strip-everything rule above is superseded by the Plan
+decision of 2026-11-30. Stage 02 showed that strip-all costs wide-gamut photos
+their colour and leaves staff without the capture date, while GPS is the one
+field privacy actually turns on. The shipped rule keeps the capture date
+(`DateTimeOriginal`, else `DateTimeDigitized`, written under its own tag) with
+its matching offset, and the source ICC profile, in JPEG and PNG output; it
+never writes GPS, Make/Model/software/camera settings, `Orientation` (the pixels
+are already upright), `DateTime`, XMP, IPTC, COM/text, PNG text chunks, or
+`tIME`. HEIC output carries neither the date nor the profile through the current
+seam, and the interface says so per format. Extraction is best-effort: a parse
+failure yields no metadata and never fails a conversion. The old blanket
+"no metadata" matrix gate is restated field by field as
+`format_matrix::outputs_carry_exactly_the_kept_metadata` over 43 non-error
+fixtures / 255 outputs. The privacy pitch narrows to what it always was:
+location never survives.
 
 ---
 
@@ -260,6 +354,8 @@ file would be more inspectable.
 
 **Revisit if.** We add presets, CLI defaults, or enterprise deployment settings.
 
+**Superseded** by D19 (2026-12-03).
+
 ---
 
 ## D12 — One image per HEIC container
@@ -308,6 +404,8 @@ a second window (two conversions could run concurrently in separate processes).
 **Revisit if.** We register as the default HEIC handler — then single-instance
 behavior matters.
 
+**Superseded by D22 (2026-12-03).**
+
 ---
 
 ## D15 — Plan all output paths before the batch starts
@@ -323,12 +421,432 @@ file mid-conversion is blocked, which keeps the plan valid.
 
 ---
 
+## D16 — The scale bar is absolute, measured by a local recorded benchmark with a fixed protocol
+
+**Context.** The product promises that a staff member can point it at a few
+hundred photos and walk away; stage 02's goal is a 1,000-image batch inside a
+stated time and memory budget. The only large-batch number the project had was
+2.05 s for 120 files, measured on a 16 GiB tmpfs with a warm cache — a real
+measurement of that run, but not a disk number and not quotable as the bar. A
+bar needs a machine, a protocol, a cache state, and a way to prove a run did not
+silently ignore a red line.
+
+**Decision.**
+
+1. **The conversion bar is absolute and is enforced on the reference machine
+   only:** 200 images in ≤ 60 s, 1,000 in ≤ 300 s, peak RSS ≤ 1 GiB. A run
+   asserts those when `HIC_SCALE_ENFORCE=1`; otherwise it prints the verdict
+   lines and asserts only the structural invariants (every item has an outcome,
+   zero failures, claimed outputs exist, no `.part`). Every run prints the CPU
+   model, core count, RAM, filesystem type, and disk, so a non-reference number
+   is never presented as the bar. `MachineFingerprint::is_reference()` is true
+   only for `Intel(R) Core(TM) Ultra 7 268V` with 8 logical CPUs.
+2. **The measured protocol is JPEG output at `Balanced`, no resize cap, into a
+   chosen folder on the same real disk, from a source cache measured cold at
+   scan start and again immediately before `convert_all`.** That is the
+   staff path (PRODUCT goal 1). HEIC output is an accepted extra and PNG output
+   is slower by content design; neither is barred, neither is measured in this
+   run.
+3. **The 200/1,000 measurement is a local, recorded benchmark and never a CI
+   job.** The hosted Rust job already takes about 22 minutes cold; a shared free
+   runner cannot produce a meaningful wall clock. CI gains no timing test.
+   `scripts/scale-check.sh` is the reproduction path and
+   `docs/verification/<date>/SCALE.md` is the record.
+4. **Queue readiness is measured apart from the conversion bar.** Readiness is
+   scan plus one thumbnail per file. It has a gate of 45 s for 1,000 files (15%
+   of the 300 s bar) and a separate 8 s bar for the 40-file screenful the app
+   asks for when the queue opens; the screenful bar is deliberately not the
+   1,000-file bar scaled down (1.8 s), because fixed per-run cost dominates at
+   that size. The driver measures only the screenful, and `bar_for(files)`
+   supplies the only bar valid for the count measured (8 s at 40, 45 s at
+   1,000, none otherwise). The pre-fix 1,000-thumbnail phase measured 107.4 s at
+   428.8 ms mean with four in flight, so the visibility-gated fix shipped; the
+   enforced run then measured the screenful at 4.5 s and printed
+   `not measured: full-list readiness` instead of a cross-count PASS.
+
+**Consequences.**
+
+- **Decision 5: the batch is synthesized at test time and lives outside the
+  repository.** Seven masters are built from integer math and copied into 1,000
+  named inputs (600 HEIC / 300 JPEG / 100 PNG); `batch/recipe.json` records the
+  recipe and lets later runs reuse both batches without hashing. Any
+  `HIC_SCALE_DIR` inside the checkout is refused, so `git status` stays free of
+  generated images.
+- **Decision 6: cold means `sync(2)` + `POSIX_FADV_DONTNEED`, verified with
+  `mincore`.** No root is available for `drop_caches`. Each timed phase takes
+  two readings: one before the scan, and one immediately before `convert_all`
+  after the scan, because the scan drains every HEIC file and the pre-scan
+  reading would describe a cache the conversion no longer has. Both are printed
+  (scan start and conversion start); the run is labelled by the worst reading,
+  and is `unknown — not proven cold` if any reading was unmeasured or any advice
+  call failed. A sampled resident share above 5% labels the run `warm-partial`;
+  an eviction that could not be attempted is never called cold. The 2026-11-25
+  re-run's four readings were all 0.00% and the run is labelled cold.
+- **Decision 7: scanning's share is 15%** — 9 s of the 60 s bar and 45 s of the
+  300 s bar. The measured scans were 0.3 s of 37.0 s and 1.4 s of 193.1 s, so
+  the metadata probe did not ship; `heic.rs` and `scan.rs` are untouched.
+- **Decision 8: cancellation's 2 s criterion is acknowledgment, not drain.** It
+  covers click → "Cancelling…" shown; the harness separately records drain (flag
+  set → `convert_all` returns) and never asserts it. On the built app the
+  acknowledgment was observed at +41.5 ms (+997 ms to the UI returning) from a
+  ~42 fps capture; the harness drain was 0.9 s with 500 of 1,000 written.
+- **Decision 9: the ordered commit's throughput cost is the gate wait.** The
+  harness measures worker-seconds blocked in `wait_for` as a share of
+  wall × workers: 23.32% at 200 and 22.97% at 1,000 in the 2026-11-25 enforced
+  run (23.50% and 22.91% in the 2026-11-24 run). That bounds what contiguity
+  costs; write time is reported apart from it.
+- **Footprint.** The measured peak is ~14.4 GiB (6.54 GiB sources, ~7.85 GiB
+  outputs), 2.2× the 3.0 GiB the spec guessed, so `scripts/scale-check.sh`
+  requires 18 GiB free rather than the spec's 8 GiB.
+- **Cost of the bar.** A full enforced run takes roughly 7 minutes plus a
+  release rebuild on the reference machine, which is why it is run deliberately
+  and recorded, not wired into a gate.
+
+**Alternatives.** A slowdown factor for IT's office hardware (no such machine
+has been measured, so it would be a guess); hosted-CI timing (meaningless on a
+shared runner); a tmpfs run (fast, and not the disk behavior the product ships
+on); measuring readiness inside the conversion bar (it would hide which path
+missed).
+
+**Revisit if.** IT supplies its actual office hardware — then record its
+fingerprint and number as a second, labelled data point rather than replacing
+the reference bar — or the 1,000-image ceiling grows enough that the ~7-minute
+run stops being comfortable.
+
+---
+
+## D17 — Publishing an output never clobbers a file that appears mid-write
+
+**Context.** `write_atomic` checked `target.exists()` before writing the temp and
+then published with `std::fs::rename`, which replaces an existing destination. A
+file created at the target during the write window was destroyed silently — the
+one place the "no silent overwrite" invariant could still break (review finding
+`C1-20261125`). The planner also reserved names by exact `PathBuf`, so on a
+case-insensitive filesystem two items differing only by case could plan the same
+entry (`C2-20261125`).
+
+**Decision.** With `overwrite` off, the publish is `std::fs::hard_link(temp,
+target)` followed by `std::fs::remove_file(temp)`. `link(2)` fails with `EEXIST`
+when the destination exists, so the publish itself cannot replace a file; the
+`exists()` probe stays only as a fast pre-filter for a friendlier error.
+`overwrite` on keeps plain `rename`. Where hard links are unavailable
+(`ErrorKind::Unsupported`/`PermissionDenied` — some Windows and network
+filesystems), the publish falls back to check-then-rename and the residual race
+is named in `BEHAVIOR.md` §2. One `path_key` function — Unicode simple case
+folding over the whole path — is used for the planner's reserved set, the
+`SourceSet`, and the write-site existence guard, so the three cannot drift.
+
+**Consequences.** A mid-write creator survives byte-identical and the item fails
+with `already exists`; a failed link leaves the target untouched and the temp is
+removed by the drop guard. Over-folding can cost an extra ` (n)` suffix on a
+case-sensitive filesystem; user-visible names for non-colliding files are
+unchanged. Crash durability is unchanged (still no `sync_all`). Windows and
+macOS are not platform-verified; the code must only compile there.
+
+**Revisit if.** A filesystem where hard links are the norm for publishing becomes
+a support problem, or Windows verification (stage 05) shows the fallback in
+practice.
+
+---
+
+## D18 — The scale harness owns its root, and a run that is not the bar fails
+
+**Context.** `ensure_batch` and `reset_output` recursively deleted `batch/`,
+`batch-200/`, and `out-*` under any accepted root, and a failed run left those
+trees behind (`S1`, `X1`). `HIC_SCALE_ENFORCE=1` panicked only on over-bar
+values, so a reduced or tmpfs run exited zero (`N3`), and the readiness verdict
+compared a 40-file screenful against the 1,000-file bar with a hardcoded
+constant (`N4`).
+
+**Decision.** The harness creates and removes `batch/`, `batch-200/`, and
+`out-*` only under a directory whose leaf name is `hic-scale` and that carries a
+`.hic-scale-root` sentinel written on first creation; the driver and
+`scripts/scale-check.sh` both refuse anything else before deleting a byte or
+checking free space. The script's `EXIT` trap removes `out-*` and `.part` files
+on any failure unless `HIC_SCALE_KEEP=1`, printing each removed path with its
+size. `enforce(run, verdicts)` fails independently when the count is not the
+recipe's 1,000, the root is tmpfs, the machine is not the reference, or a
+verdict is over its bar. `bar_for(files)` supplies the only bar valid for a
+readiness count — 8 s at 40, 45 s at 1,000, none otherwise — and the driver
+prints `not measured: full-list readiness` instead of a cross-count PASS. The
+cache eviction and `mincore` probe moved to immediately before `convert_all`,
+after the scan.
+
+**Consequences.** A mistyped `HIC_SCALE_DIR` can no longer lose a directory that
+happens to hold `batch/` or `out-*`, and a smoke run cannot be quoted as the
+bar. A root created before the sentinel existed must be marked once by hand
+(`touch <root>/.hic-scale-root`). Full-list (1,000-thumbnail) readiness is no
+longer measured by the driver; its previously recorded 107.4 s stands only as
+the pre-fix number.
+
+---
+
+## D19 — Settings in a human-readable file under the app config directory
+
+**Context.** D11 kept settings in webview localStorage: invisible to
+support, tied to the webview profile, and lost if the identifier changes.
+
+**Decision.** Settings persist in `settings.json` under Tauri's app config
+directory (`app_config_dir()` joins the platform config directory with the
+bundle identifier `io.darticus.heicconverter`): `$XDG_CONFIG_HOME`/`~/.config`
+on Linux, `~/Library/Application Support` on macOS, `%APPDATA%` on Windows.
+The file is pretty-printed JSON with the five existing keys. Missing,
+empty, or corrupt files fall back to the defaults and are rewritten on the
+next launch or settings change; the old `heic-converter.settings.v1`
+localStorage key is read once and removed. Rust only moves bytes; parsing,
+validation, and defaults live in `src/settings.ts`.
+
+**Consequences.** Support can inspect, edit, and reset settings; upgrades
+and display-name changes keep them because the path uses the identifier,
+not `productName`. Changing the bundle identifier still moves the file, so
+it is a data migration. Writes are atomic (temp file then rename). Save
+failures stay silent, as before.
+
+---
+
+## D20 — Staff-facing failures are translated in the UI
+
+**Context.** Backend error strings are written for whoever debugs the
+conversion — `could not write file: …`, `HEIC decode failed: …`, `invalid
+output path: …` — and the app showed them verbatim as the message. A staff
+member reading "refusing to overwrite the source image" has no next step and no
+way to tell a corrupt file from a permissions problem.
+
+**Decision.** The wire keeps the technical text unchanged: Rust, the IPC
+payloads, `FileOutcome.error`, `ScanResult.skipped[].reason`, and the Tauri
+command rejections are untouched. A pure frontend module, `src/errors.ts`,
+owns the presentation. It classifies each string into a `FailureKind`, supplies
+a pinned plain-language sentence and a concrete next step, and keeps the raw
+text as `detail` behind a `Details` disclosure. Rows, the banner's per-cause
+line, and the error toast all render that shape; error toasts do not
+auto-expire, so their Details stay readable. An unknown message falls back to
+the generic "Something went wrong." copy with its raw text in Details.
+
+**Consequences.** Staff never see raw internals as the message. No Rust, IPC,
+or fixture string changes, so the backend and the Rust tests are untouched. A
+new backend message needs a copy entry and a classification branch; until it
+has one it falls back to the generic copy rather than blocking the build. The
+translation is one more place to update when backend wording changes.
+
+---
+
+## D21 — The staff path is tested through the rendered window
+
+**Context.** The frontend suite tested the pure helpers — formatting, estimate
+math, the state machine, row mapping, settings, and error copy — while the window
+staff actually use rendered in no test. Two defects lived in that untested
+layer: Clear all left the thumbnail seen-set populated, so a re-added file never
+got a picture again, and a row could be removed mid-conversion. Rebuilding the
+state layer without a rendered test would have moved that risk instead of
+removing it.
+
+**Decision.** Component tests use React Testing Library with user-event and
+jest-dom under the existing Vitest/jsdom setup (`src/App.test.tsx`, `src/test/`).
+Each test renders the real `App`; only the boundary is faked — `src/api.ts`
+(automocked), `@tauri-apps/api/event`, `@tauri-apps/api/webview`, and
+`@tauri-apps/plugin-dialog`. Conversion is a deferred the test resolves, progress
+events are emitted through the recorded listener, and `tabTo` proves keyboard
+reachability with Tab. Timers are real: the one wait is the 450 ms estimate
+debounce. Assertions are made by role and accessible name, never by component
+internals, class names beyond the thumbnail image, or reducer state.
+
+**Consequences.** The five staff flows — add → estimate → convert → finish →
+reveal; cancel; one bad file among good; Clear → re-add; keyboard-only — run in
+`npm test` with no browser, Tauri process, network, or real filesystem. Tauri
+command shapes are faked at the seam, so Rust behavior stays covered by the Rust
+suite rather than these tests. A new visible string or accessible role is now a
+test-maintenance point, and a behavior change in the window has to be reflected
+there.
+
+---
+
+## D22 — One process: a second launch adopts its files in the running window
+
+**Context.** D14 accepted no single-instance handling: a second launch opened a
+second window, and two processes could convert at once. That contradicts the
+stage 03 goal that a second launch cannot start a competing conversion, and it
+loses the files a file manager handed to the second launch. Users expect "Open
+with" to put the photo in the window they already have.
+
+**Decision.** Add `tauri-plugin-single-instance` 2.5.5 and register it as the
+first plugin on the builder, before the opener and dialog plugins. The plugin's
+callback filters the second process's `argv` against its own `cwd`
+(`single_instance::paths_from_args`), buffers non-empty results in
+`PendingPaths`, shows/unminimizes/focuses the `main` window, and emits a
+`single-instance` event. The event is a signal only: `src/App.tsx` runs one
+mount-only adopt-paths effect that registers the listener first, reads the
+first process's `startup_paths()`, then drains through the `take_pending_paths`
+command, so a launch that beats the listener is not lost. Every result goes
+through the current `addPaths`, so the existing converting guard and dedupe
+still apply. Registration is first because plugins run in registration order
+and a second process must be stopped before the rest of setup runs.
+
+**Consequences.** A second launch exits before Tauri setup and never creates a
+second window. Its files join the queue when idle and are refused with "Let the
+current conversion finish first." during a conversion. Relative paths resolve
+against the second launch's working directory, so `heic-image-converter
+ui/photo.heic` works from anywhere. The buffer deduplicates and drains exactly
+once, and a poisoned mutex is recovered instead of taking the app down. The
+plugin uses DBus on Linux, a named mutex on Windows, and a Unix socket on
+macOS; a Flatpak build must grant the app's own
+`io.darticus.heicconverter.SingleInstance` DBus name (stage 04). Its crate
+metadata declares `rust-version = 1.90`, which raises the documented Rust
+minimum from 1.85.
+
+**Amendment (2026-12-08).** The `show`/`unminimize`/`set_focus` half does not
+work under Hyprland/Wayland: the compositor denies the app's own activation
+request because the second process forwards no activation token, and the PM
+declined an urgency-hint fallback. One of eight measured launches raised. The
+handoff, adoption, and one-process guarantees above are unaffected; the raise is
+moved to stage 04 as its own feature. Evidence:
+`docs/verification/2026-12-08/FINDING-single-instance-raise.md`.
+
+**Alternatives.** Ignore a second launch (the files disappear; rejected), queue
+the second launch as a separate batch (needs cross-process coordination and
+still starts a competing window; rejected), or focus the window without
+adopting paths (keeps the one-window rule but loses the reason for the launch;
+rejected).
+
+**Revisit if.** A CLI or mobile build needs more than one concurrent process,
+or Flatpak packaging cannot grant the single-instance DBus name.
+
+---
+
+## D23 — The Linux picker is the desktop's XDG-portal dialog
+
+**Context.** The 2026-11-18 M1 run recorded that `wtype -k Escape` sent to the
+app surface did not dismiss the native picker. The GTK dialog was a separate
+client, so the keystroke never reached it; closing the app was the only reliable
+exit. The product promises that Escape closes the picker and leaves the app
+running.
+
+**Decision.** Build `tauri-plugin-dialog` 2.8.4 with
+`default-features = false, features = ["xdg-portal"]`. On Linux the picker is
+the desktop's XDG-portal dialog, which owns focus and Escape like every other
+portal picker. Windows (`IFileDialog`) and macOS (`NSOpenPanel`) keep their
+native dialogs. The frontend still holds one picker at a time through
+`pickerBusy` and restores focus to the trigger in `finally`.
+
+**Consequences.** The app needs a running XDG-portal backend and `zenity` on
+Linux at runtime; stage 04 owns packaging that prerequisite. A missing
+prerequisite degrades to a silent cancel (a null result, not a thrown error),
+so the manual run (M1, Task 10) is what records which dialog actually appeared.
+Escape behavior is now the desktop's, not a keystroke forwarded from the app
+surface. No dialog IPC payload or command changed.
+
+**Alternatives.** Keep the in-process GTK3 picker (Escape is swallowed;
+rejected), forward the key to the dialog's separate client by window handle
+(compositor-specific and fragile; rejected), or shell out to `zenity` (loses
+filters and multi-select; rejected).
+
+**Revisit if.** A supported Linux target cannot run a portal backend, or
+packaging cannot ship the prerequisite.
+
+---
+
+## D24 — One primary action per state, and focus follows it
+
+**Context.** Several controls could look like the next step at once, and focus
+fell back to `<body>` after Clear, a failed conversion, or a dismissed banner.
+Disabled controls said nothing about why they were disabled, so a staff member
+had no way to tell "wait" from "broken".
+
+**Decision.** Derive `showResultsPrimary` from
+`phase === "finished" && summary !== null && !summary.cancelled &&
+summary.firstOutput !== null`. Mark the one primary control with the semantic
+attribute `data-primary="true"` — `Choose images`, `Convert`, or
+`Show results` — and keep the CSS class only as presentation. One previous-state
+effect implements the ordered focus table: first add → `Convert`; queue emptied
+while reading → the drop-zone container; queue emptied otherwise →
+`Choose images`; converting → `Cancel`; finished → `Show results` when primary,
+else `Convert`; failed conversion → `Convert`; banner dismissed → `Convert`.
+While converting, the rail carries the note "Settings are locked while
+converting." and the queue/remove buttons carry the title "Wait for the
+conversion to finish"; while reading, the empty-state pickers carry "Wait for
+the files to finish reading". The drop zone gets `tabIndex={-1}` solely so it
+can receive programmatic focus when both pickers are disabled.
+
+**Consequences.** At most one `data-primary="true"` exists in every state, and
+tests assert the attribute rather than a class name. A cancelled batch and an
+all-failed batch keep `Convert` primary, and a running conversion has none. No
+control has a positive `tabindex`; document order stays visual order. Focus
+never lands on a notice, a setting change, an estimate settling, or an add to a
+non-empty queue. The new visible copy is a test-maintenance point, and the
+native picker's focus return is separate (capture and restore around `open`).
+
+**Alternatives.** Use the CSS class as the test contract (couples tests to
+styling; rejected), let the browser decide focus (keyboard users lose their
+place; rejected), or focus the first control on every render (steals focus from
+settings and progress; rejected).
+
+**Revisit if.** Screen-reader or accessibility work (outside stage 03's
+keyboard-only scope) changes the focus policy.
+
+---
+
+## D25 — The stage-03 hardening pass (2026-12-04)
+
+**Context.** The 2026-12-04 stage-03 review
+(`.ssc/reviews/review-stage-03-staff-facing-app-2026-12-04.md`) accepted 26
+findings for a hardening feature and deferred four below-floor ones. The code
+findings were real safety holes, not polish: a non-UTF-8 argv entry panicked
+launch adoption, an unchecked ICC profile could turn a convertible file into a
+failure, a HEIC auxiliary transform could suppress a needed EXIF rotation, Clear
+during a scan was undone when the scan landed, and the settings load/range
+paths could overwrite a good file or brick every invoke. Several living docs
+still described stage-01/02 behaviour.
+
+**Decision.** Land one hardening pass
+(`.ssc/stages/stage-03-staff-facing-app/feature-07-hardening-review-2026-12-04.md`)
+without reopening features 01–06:
+
+- intake argv with `args_os()` so an invalid-UTF-8 path cannot panic;
+- cap every extracted ICC profile at `MAX_ICC_BYTES` (1 MiB) and drop an
+  oversized profile instead of failing the file;
+- bind a HEIC `irot`/`imir` to the primary item via `pitm`/`ipma`, treat an
+  identity transform as none, and fall back to EXIF orientation when the
+  primary is not positively transformed; the two transform-precedence fixtures
+  stay in `MATRIX_EXCLUDED`, so the matrix still reports 255 outputs;
+- carry IPTC in `metadata.jpg`, walk JPEG APP13, and assert all 12 metadata
+  outputs (two fixtures × three formats × two presets) are free of it;
+- bound `maxDimension` to the backend `u32`, represent a failed settings read as
+  `loadFailed` so the mount save and legacy-key removal are skipped, and run
+  both settings commands off the IPC thread with an exclusive, owner-only temp
+  file;
+- add a scan epoch so a landing scan cannot undo Clear, with the three reducer
+  tests and the transition-table note;
+- prove the rendered per-format hint and all 20 failure labels, and fix the
+  picker latch/focus so Escape works during a scan and focus never falls to
+  `<body>`;
+- guard the manual script's `close` and `second` against unrelated PIDs and
+  zero-path handoffs;
+- correct the fixture README, README, BUILD, BEHAVIOR, ARCHITECTURE, and this
+  file so the docs state the shipped per-format metadata rule, the stratified
+  six-sample estimator, the current dated runs, the Node range, the `tauri dev`
+  app-argument form, and the translated skip notice.
+
+**Consequences.** C5, T2, U3, and U4 remain deferred; features 01–06 keep their
+verified status. The suite is now 286 Rust tests (5 ignored) and 153 frontend
+tests, with the corpus at 47 files (45 decodable plus two corrupt). The doc
+corrections are part of the change, so restoring the old profile-drop or
+three-image estimator text is a regression, not a tidy-up.
+
+**Alternatives.** Ship the code hardening without the doc pass (rejected: the
+M1–M7 contradictions would invite the same defects back), or defer every
+Medium (rejected: the accepted findings were cheap and user-visible).
+
+**Revisit if.** A later stage adds a metadata toggle or a second codec seam, at
+which point the per-format rule and `MAX_ICC_BYTES` need re-deriving.
+
+---
+
 ## Open questions for the PM
 
-1. Is metadata preservation a feature or a non-goal? (Affects D8 and the
-   privacy pitch.)
+1. ~~Is metadata preservation a feature or a non-goal? (Affects D8 and the
+   privacy pitch.)~~ Resolved 2026-11-30: keep the capture date and colour
+   profile, drop GPS and everything else (D8 update).
 2. Is HEIC *output* actually required long-term, given the GPL constraint?
-3. Should the app own the `.heic` file association (D14, single-instance)?
+3. Should the app own the `.heic` file association (D14)?
 4. What is the realistic batch ceiling — 50 photos, 5,000? (Affects D6, D15,
    and whether a job queue with resume is needed.)
 5. Are Windows and macOS first-class from day one, or is Linux the only target

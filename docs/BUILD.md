@@ -2,9 +2,18 @@
 
 ## Prerequisites
 
-- **Rust** 1.85+ (edition 2024). Verified with 1.99.1.
-- **Node** 22+ (Vite 8 requires 20.19+/22.12+). Verified with 26.13.1.
+- **Rust** 1.90+ (edition 2024). Verified with 1.99.1. The minimum moved
+  from 1.85 because `tauri-plugin-single-instance` 2.5.5 and
+  `tauri-plugin-dialog` 2.8.4 both report `rust-version = "1.90"` in
+  `cargo metadata` for the locked packages; the plugin crate README's 1.94
+  figure is not what the locked package declares.
+- **Node** 20.19+ or 22.12+ (matching Vite 8's `engines.node`; this project
+  declares the same range in `package.json`). Verified with 26.13.1.
 - **Tauri v2 system dependencies** for the host OS.
+- **XDG desktop portal backend plus `zenity`** on Linux for the native picker.
+  `tauri-plugin-dialog` is built with the `xdg-portal` feature, so the picker
+  is the desktop's portal dialog and `zenity` is the fallback. A missing
+  prerequisite makes the picker cancel silently rather than throw.
 - **C/C++ toolchain** for linking the static codec bundle (the normal Rust
   toolchain is enough on Linux and macOS; Windows needs the MSVC build tools).
 - **Bash** — `scripts/ci.sh` and `scripts/heif-artifacts.sh` run on the bash 3.2
@@ -14,14 +23,21 @@
 Linux (Arch, as used for development):
 
 ```bash
-sudo pacman -S --needed webkit2gtk-4.1 libsoup3 gtk3 librsvg base-devel
+sudo pacman -S --needed webkit2gtk-4.1 libsoup3 gtk3 librsvg base-devel \
+  xdg-desktop-portal xdg-desktop-portal-hyprland xdg-desktop-portal-gtk zenity
 ```
+
+Use the portal backend for your compositor (`xdg-desktop-portal-hyprland` on
+Hyprland, `xdg-desktop-portal-gnome` on GNOME, and so on) plus
+`xdg-desktop-portal-gtk` as the general fallback; `zenity` is the dialog
+fallback when the portal is unavailable.
 
 Linux (Debian/Ubuntu, as used in CI):
 
 ```bash
 sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev \
-  librsvg2-dev patchelf libgtk-3-dev libsoup-3.0-dev
+  librsvg2-dev patchelf libgtk-3-dev libsoup-3.0-dev \
+  xdg-desktop-portal xdg-desktop-portal-gtk zenity
 ```
 
 Windows: WebView2 (present on current Windows 10/11), Visual Studio Build
@@ -193,11 +209,16 @@ Dev mode loads the frontend from Vite on `http://localhost:1420` with HMR. The
 CSP includes `ws://localhost:1420` and `http://localhost:1420` for that reason;
 production assets are served from the app itself.
 
-Seed the queue from the command line:
+Seed the queue from the command line. The second `--` separates the app's
+arguments from the runner's, so only what follows it reaches the app:
 
 ```bash
-npm run tauri dev -- /path/to/photos
+npm run tauri -- dev -- -- /path/to/photos
 ```
+
+`tauri dev --help` states the form directly: `tauri dev -- [runnerArgs] --
+[appArgs]`. Without the second `--`, the path lands in the runner's argument
+list and never enters the queue.
 
 ## Test
 
@@ -217,11 +238,26 @@ isolation — no window, network, or external tool involved. A corpus integrity
 suite also replays the committed images in `src-tauri/tests/fixtures/` against
 their manifest.
 
-Frontend tests cover the pure logic in `src/format.ts` and `src/rows.ts`: byte
-formatting, target-pixel math, settings load/save/validation, and the
-outcome-to-row mapping — 37 tests across 2 files. React components, DOM
-interaction, and the UI state layer are not covered yet. `npm run test:watch`
-keeps Vitest running and re-runs on change.
+Frontend tests have two layers. The pure logic in `src/format.ts`,
+`src/machine.ts`, `src/rows.ts`, and `src/settings.ts` is covered directly: byte
+formatting, target-pixel math, the estimate key/lifecycle, settings parsing,
+serialisation, first-run migration, durable writes, the window state machine,
+and the outcome-to-row mapping. `src/App.test.tsx` drives the real window through
+the staff path against a fake Tauri backend (dialog, events, webview, and
+`src/api.ts`), and `src/test/` holds the setup, fixtures, and harness that render
+it. `npm run test:watch` keeps Vitest running and re-runs on change.
+
+The measured suite at the time of writing:
+
+```
+src/App.test.tsx
+src/errors.test.ts
+src/format.test.ts
+src/machine.test.ts
+src/rows.test.ts
+src/settings.test.ts
+→ 6 test files passed, 153 tests passed
+```
 
 Formatting:
 
@@ -383,10 +419,12 @@ restore. The failure lines above are copied from those logs, not predicted.
 
 ### Regenerating the fixture corpus
 
-`src-tauri/tests/fixtures/` holds 22 synthetic images plus `manifest.json`
-(pins each fixture's bytes and SHA-256), `README.md` (the corpus
-documentation), and `generate.sh` (the generator). Regenerate only when a
-fixture genuinely needs to change:
+`src-tauri/tests/fixtures/` holds 47 fixtures: 45 decodable synthetic images
+plus two corrupt inputs, alongside `manifest.json` (pins each fixture's bytes and
+SHA-256 and the one ICC asset), `README.md` (the corpus documentation),
+`generate.sh` (the generator), `patch-exif-orientation.py` (the EXIF helper), and
+the `icc/` asset directory. Regenerate only when a fixture genuinely needs to
+change:
 
 ```bash
 (cd src-tauri/tests/fixtures && ./generate.sh)
@@ -395,10 +433,88 @@ cargo test -- --ignored update_fixture_manifest
 cargo test
 ```
 
-`generate.sh` needs ImageMagick 7 (`magick`), `heif-enc`, `heif-info`, and
-`exiv2`. Those are developer-machine tools only: CI never installs or runs
-them, and `cargo test` reads the committed fixtures and manifest — no external
-tooling, no network access.
+`generate.sh` needs ImageMagick 7 (`magick`), `heif-enc`, `heif-info`, `exiv2`,
+and Python 3 (`python3`); it fails before drawing anything if one is missing.
+Those are developer-machine tools only: CI never installs or runs them, and
+`cargo test` reads the committed fixtures and manifest — no external tooling, no
+network access.
+
+The generator stages every file in a scratch directory and installs only after
+all recipes and postconditions pass. It never rewrites a committed fixture
+silently: when regenerated bytes differ it names the files and exits with the
+`ALLOW_FIXTURE_CHANGES=1` message instead of copying anything; set that variable
+only to accept a change you intended. `patch-exif-orientation.py` exists because
+`heif-enc` turns a source JPEG's EXIF into container rotation and `exiv2` cannot
+write BMFF, so the EXIF-only HEIC is produced by encoding and then patching the
+tag in place.
+
+The generator is deterministic: use only deterministic operators (never
+`plasma:` or `+noise`, which ImageMagick seeds from the clock), always write PNGs
+with `-define png:exclude-chunks=date,time`, and force `-depth 8 -type
+TrueColor` before encoding. Verify with two consecutive runs in a scratch copy;
+`diff -r` must be silent.
+
+## Scale measurements
+
+The 200- and 1,000-image conversion bar is a local, recorded benchmark and is
+**never a CI job** (feature 06 decision 3): a shared runner cannot produce a
+meaningful wall clock, and a full run needs roughly 7 minutes plus a release
+rebuild. It is Linux-only — the harness reads `/proc/self/status`, calls
+`posix_fadvise`, and uses `mincore`/`mmap` — and needs the **release profile**
+(`--release --locked`); a debug build decodes and encodes roughly an order of
+magnitude slower, so its numbers are not the bar.
+
+```bash
+scripts/scale-check.sh
+```
+
+The script resolves the repository from its own path, pins `HIC_SCALE_DIR`, and
+refuses a root inside the checkout, a root on tmpfs/ramfs (unless opted in), and
+a root whose last path component is not `hic-scale`. It then requires **18 GiB
+free** and runs the ignored driver with `HIC_SCALE_ENFORCE=1`, `--test-threads=1`,
+and `--nocapture`, teeing to `HIC_SCALE_LOG` when set.
+
+**Root ownership.** The harness writes a `.hic-scale-root` sentinel into a root
+on first creation; an existing root without it is refused before anything is
+deleted or the free-space check runs, because `batch/`, `batch-200/`, and
+`out-*` are only ever removed under a root the harness claimed. A root the
+script creates is marked automatically. To adopt a directory you are sure is the
+scale root, create the marker once by hand and re-run:
+
+```bash
+touch "$HOME/.cache/hic-scale/.hic-scale-root"
+```
+
+A failed run removes its `out-*` trees and any `.part` files on exit, printing
+each path with its size; `HIC_SCALE_KEEP=1` keeps them. The generated sources
+(`batch/`, `batch-200/`, `masters/`) always stay for reuse.
+
+The 18 GiB floor is a measured deviation from the feature spec's 8 GiB: the
+observed peak footprint is **~14.4 GiB** — sources 6.54 GiB (`batch/` 5.43 +
+`batch-200/` 1.09 + `masters/` 0.03) and outputs ~7.85 GiB (`out-200/` 0.92 +
+`out-1000/` 4.62 + `out-cancel/` 2.31) — 2.2× the spec's 3.0 GiB source
+estimate. Budget about 18 GiB of free space on a real filesystem; the outputs
+are removed after the run unless kept.
+
+| Variable | Meaning |
+|---|---|
+| `HIC_SCALE_DIR` | Absolute scale root. `scripts/scale-check.sh` defaults it to `$HOME/.cache/hic-scale`; the driver itself (`cargo test … --ignored`) also honours `$XDG_CACHE_HOME`. Never inside the repository, and its last component must be `hic-scale`; an existing root must carry `.hic-scale-root`. |
+| `HIC_SCALE_TOTAL` | Slot count for a reduced smoke run; default `1000`. `40` exercises every phase in a fraction of the time, and its numbers are explicitly not the bar — under `HIC_SCALE_ENFORCE=1` a reduced count **fails** the run. |
+| `HIC_SCALE_ENFORCE` | `1` turns printed `FAIL` verdicts into a panic and fails the run when the count is not the recipe's 1,000, the root is tmpfs, or the machine is not the reference. `scripts/scale-check.sh` always sets it; without it a run prints the numbers and asserts only the structural invariants. |
+| `HIC_SCALE_KEEP` | `1` leaves `out-200/`, `out-1000/`, and `out-cancel/` behind for inspection, including after a failure. |
+| `HIC_SCALE_ALLOW_TMPFS` | `1` accepts a tmpfs/ramfs root. A tmpfs wall clock is never the real-disk bar, and the run says so; under enforcement it fails. |
+| `HIC_SCALE_LOG` | Path to tee the run's output to. |
+
+The driver prints the machine fingerprint (CPU model, logical CPUs, RAM,
+filesystem), the disk, the batch size, the scan-start and conversion-start
+eviction readings, a Markdown table per phase, and a `PASS`/`FAIL` verdict
+block. Only the named reference machine
+(`Intel(R) Core(TM) Ultra 7 268V`, 8 logical CPUs) produces the bar; every other
+machine's numbers are labelled. The current evidence is
+`docs/verification/2026-11-25/SCALE.md`.
+
+Generated batches, masters, and outputs live outside the checkout, so
+`git status --porcelain` stays free of them.
 
 ## Offline builds
 
@@ -487,7 +603,17 @@ The AppImage is large because it bundles the GTK/WebKit support libraries it
 needs to run on systems without them. The deb/rpm rely on system packages.
 
 Bundle settings live in `src-tauri/tauri.conf.json`: product name, identifier,
-window size, CSP, targets, category, license, icons.
+window size, CSP, targets, category, license, icons. Changing the bundle
+identifier moves the settings file (`settings.json` under the app config
+directory) and is therefore a data migration, not a rename.
+
+**Flatpak and packaging note (stage 04).** The single-instance plugin's Linux
+handoff is a DBus name, so a Flatpak manifest must grant the app's own
+`io.darticus.heicconverter.SingleInstance` name (alongside the portal
+interfaces the dialog plugin already uses). Without it a second launch cannot
+reach the running window. The `.deb`/`.rpm`/AppImage packages must also pull in
+or document the XDG-portal backend and `zenity`; the picker is the desktop's
+portal dialog, and a missing prerequisite cancels silently.
 
 ## Cross-platform builds
 
@@ -557,6 +683,8 @@ warnings until it is.
 | libheif (bundled) | 1.23.6 | reported by `heif::libheif_version()` |
 | `image` | 0.25.10 | all non-HEIC codecs |
 | `tauri` | 2.12.6 | shell, capabilities, CSP |
+| `tauri-plugin-single-instance` | 2.5.5 | one-process handoff; DBus on Linux, mutex on Windows, Unix socket on macOS; `rust-version = 1.90` |
+| `tauri-plugin-dialog` | 2.8.4, `xdg-portal` | Linux picker is the desktop's portal dialog and needs a portal backend plus `zenity` |
 | `@tauri-apps/api` / `cli` | 2.12.5 | IPC + bundler |
 | React | 19.3.1 | UI |
 | Vite | 8.3.8 | frontend build |
@@ -580,6 +708,8 @@ warnings until it is.
 | `webkit2gtk-4.1` not found | Install the Tauri system dependencies |
 | HEIC encode fails with an encoder error | x265 build mismatch; the bundled binary is 8-bit only |
 | App opens, conversions do nothing | Check the WebView console; command errors surface as toasts |
+| The native picker closes immediately or never appears | No running XDG-portal backend or no `zenity` on Linux. Install the backend for the desktop plus `zenity`; a missing prerequisite is a silent cancel, not an error |
+| A second launch exits but the running window does not react | The single-instance handoff could not reach the first process. On Flatpak, grant `io.darticus.heicconverter.SingleInstance`; otherwise check that the first instance is still running |
 | Window opens tiled full-screen | Compositor rule, not the app; the config asks for 1100×780 |
 
 ## Repository layout
@@ -593,7 +723,7 @@ warnings until it is.
 │   ├── capabilities/     Tauri permissions
 │   ├── icons/            generated app icons
 │   ├── src/              Rust backend
-│   ├── tests/fixtures/   22 synthetic fixtures, manifest.json, README.md, generate.sh
+│   ├── tests/fixtures/   47 synthetic fixtures (45 non-error), manifest.json, README.md, generate.sh, patch-exif-orientation.py, icc/
 │   ├── vendor/heif-rs/   vendored, patched codec wrapper
 │   ├── vendor/heif-bundles/  pinned codec manifest + 4 committed archives
 │   ├── Cargo.toml

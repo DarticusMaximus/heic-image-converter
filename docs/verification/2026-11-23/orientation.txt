@@ -1,0 +1,14 @@
+PASS orientation-1.jpg
+PASS orientation-2.jpg
+PASS orientation-3.jpg
+PASS orientation-4.jpg
+PASS orientation-5.jpg
+PASS orientation-6.jpg
+PASS orientation-7.jpg
+PASS orientation-8.jpg
+PASS rotated.heic
+PASS container-exif-rotate.heic
+PASS container-exif-mirror.heic
+PASS exif-orientation.heic
+PASS deep10-rotated.heic
+summary: 13 of 13 checks passed

@@ -13,7 +13,7 @@ use base64::Engine;
 use image::ExtendedColorType;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 // ---------------------------------------------------------------------------
@@ -86,6 +86,29 @@ fn sample_rgb(width: u32, height: u32) -> image::RgbImage {
 fn write_png(path: &Path, width: u32, height: u32) -> PathBuf {
     ensure_parent(path);
     sample_rgb(width, height)
+        .save(path)
+        .unwrap_or_else(|err| panic!("could not write {}: {err}", path.display()));
+    path.to_path_buf()
+}
+
+/// Write a PNG of exactly `width`x`height` filled with deterministic noise.
+///
+/// The cancellation test uses this instead of `write_png`'s smooth gradient so
+/// the remaining items really have encoding work left when the cancel flag
+/// flips; the fixed seed keeps every run byte-identical.
+fn write_noisy_png(path: &Path, width: u32, height: u32, seed: u64) -> PathBuf {
+    ensure_parent(path);
+    let mut state = seed
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    let pixels = image::RgbImage::from_fn(width, height, |_, _| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let bytes = state.to_le_bytes();
+        image::Rgb([bytes[0], bytes[1], bytes[2]])
+    });
+    pixels
         .save(path)
         .unwrap_or_else(|err| panic!("could not write {}: {err}", path.display()));
     path.to_path_buf()
@@ -633,12 +656,13 @@ fn scan_reports_post_rotation_dimensions() {
 
     copy_fixture("orientation-6.jpg", &root.join("rotated.jpg"));
     copy_fixture("photo.heic", &root.join("still.heic"));
+    copy_fixture("exif-orientation.heic", &root.join("tagged.heic"));
 
     let result = scan::scan(&drop_paths(&[&root]));
 
     assert!(
         result.skipped.is_empty(),
-        "both copies are supported images, got {:?}",
+        "all three copies are supported images, got {:?}",
         result
             .skipped
             .iter()
@@ -648,8 +672,8 @@ fn scan_reports_post_rotation_dimensions() {
     assert!(!result.truncated);
     assert_eq!(
         result.files.len(),
-        2,
-        "rotated.jpg and still.heic must both be listed, got {:?}",
+        3,
+        "rotated.jpg, still.heic, and tagged.heic must all be listed, got {:?}",
         result
             .files
             .iter()
@@ -658,10 +682,13 @@ fn scan_reports_post_rotation_dimensions() {
     );
 
     // EXIF orientation 6 is stored 40x30 but displays 30x40; the scan must
-    // report the upright dimensions the conversion will produce.
-    let expected: [(&str, &str, u32, u32); 2] = [
+    // report the upright dimensions the conversion will produce. The same is
+    // true of an EXIF-only HEIC: its container carries no `irot`/`imir`, so the
+    // dimension probe has to apply the tag and list 30x40.
+    let expected: [(&str, &str, u32, u32); 3] = [
         ("rotated.jpg", "jpeg", 30, 40),
         ("still.heic", "heic", 40, 30),
+        ("tagged.heic", "heic", 30, 40),
     ];
     for (name, kind, width, height) in expected {
         let file = result
@@ -1341,6 +1368,215 @@ fn batch_isolates_per_file_failures() {
     );
 }
 
+/// Corrupt files must fail alone and multi-frame files must convert their first
+/// frame, in every output format. This extends
+/// `batch_isolates_per_file_failures` (PNG only, no multi-frame case) to JPEG
+/// and HEIC: a four-item batch — good PNG, `truncated.jpg`, `garbage.png`, and
+/// `multipage.tiff` — runs once per output format.
+///
+/// Asserted per format: four results in item order; two failures with non-empty
+/// messages that begin with one of the documented decode prefixes and carry no
+/// panic marker; successes with a real output path and byte count; no output
+/// file for either failure; and the batch not reported as cancelled.
+#[test]
+fn batch_isolates_corrupt_and_multi_frame_inputs_across_output_formats() {
+    // The three documented prefixes `decode::load` produces, in order: an
+    // unopenable file, an unreadable one, and a file that opens but does not
+    // decode. Any of the three is a readable per-file failure.
+    const ERROR_PREFIXES: [&str; 3] = ["could not open", "could not read", "could not decode"];
+    // A contained panic surfaces as this generic message and a leaked panic
+    // message carries one of these markers; neither may reach a batch row.
+    const PANIC_MARKERS: [&str; 3] = ["panicked", "RUST_BACKTRACE", "internal error"];
+
+    for format in [OutputFormat::Png, OutputFormat::Jpeg, OutputFormat::Heic] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let source_root = temp.path().join("queue");
+        let out = temp.path().join("out");
+
+        let good = write_png(&source_root.join("good.png"), 40, 30);
+        let truncated = copy_fixture("truncated.jpg", &source_root.join("truncated.jpg"));
+        let garbage = copy_fixture("garbage.png", &source_root.join("garbage.png"));
+        let multipage = copy_fixture("multipage.tiff", &source_root.join("multipage.tiff"));
+
+        let canonical_root = source_root.canonicalize().expect("canonical source folder");
+        let items = vec![
+            convert_item(&good, Some(&canonical_root), Some("good.png")),
+            convert_item(&truncated, Some(&canonical_root), Some("truncated.jpg")),
+            convert_item(&garbage, Some(&canonical_root), Some("garbage.png")),
+            convert_item(&multipage, Some(&canonical_root), Some("multipage.tiff")),
+        ];
+
+        let convert_settings = settings(format, Quality::Balanced, Some(&out), false);
+        let outcome = convert_all(
+            &items,
+            &convert_settings,
+            Arc::new(AtomicBool::new(false)),
+            |_| {},
+        );
+
+        assert!(
+            !outcome.cancelled,
+            "{format:?}: two decode failures are not a cancellation, so the batch must not report one"
+        );
+        assert_eq!(
+            outcome.results.len(),
+            items.len(),
+            "{format:?}: every queued file must produce exactly one result, got {:?}",
+            outcome
+                .results
+                .iter()
+                .map(|result| &result.path)
+                .collect::<Vec<_>>()
+        );
+
+        // Rayon's indexed collect keeps `par_iter` order, and `plan_targets`
+        // already relies on that; the batch must not reorder its rows.
+        let result_paths: Vec<&str> = outcome
+            .results
+            .iter()
+            .map(|result| result.path.as_str())
+            .collect();
+        let item_paths: Vec<&str> = items.iter().map(|item| item.path.as_str()).collect();
+        assert_eq!(
+            result_paths, item_paths,
+            "{format:?}: results must stay in item order"
+        );
+
+        // Index 0 is the good PNG, 3 is the two-page TIFF; 1 and 2 are corrupt.
+        for (index, result) in outcome.results.iter().enumerate() {
+            assert!(
+                !result.cancelled,
+                "{format:?}: {} must not be cancelled",
+                result.path
+            );
+            if index == 1 || index == 2 {
+                let error = result
+                    .error
+                    .as_deref()
+                    .unwrap_or_else(|| panic!("{format:?}: {} reports no error", result.path));
+                assert!(
+                    !error.trim().is_empty(),
+                    "{format:?}: {} failed with an empty message",
+                    result.path
+                );
+                assert!(
+                    ERROR_PREFIXES
+                        .iter()
+                        .any(|prefix| error.starts_with(prefix)),
+                    "{format:?}: {} failed with {error:?}, which does not begin with one of {ERROR_PREFIXES:?}",
+                    result.path
+                );
+                for marker in PANIC_MARKERS {
+                    assert!(
+                        !error.contains(marker),
+                        "{format:?}: {} failed with {error:?}, which carries the panic marker {marker:?}",
+                        result.path
+                    );
+                }
+                assert_eq!(
+                    result.output_path, None,
+                    "{format:?}: {} failed, so it must not claim an output path",
+                    result.path
+                );
+                assert_eq!(
+                    result.output_bytes, None,
+                    "{format:?}: {} failed, so it must not claim written bytes",
+                    result.path
+                );
+                continue;
+            }
+
+            assert_eq!(
+                result.error, None,
+                "{format:?}: {} must convert; got {:?}",
+                result.path, result.error
+            );
+            let written = result.output_path.clone().unwrap_or_else(|| {
+                panic!(
+                    "{format:?}: {} came back without an output path",
+                    result.path
+                )
+            });
+            assert!(
+                !written.trim().is_empty(),
+                "{format:?}: {} reported an empty output path",
+                result.path
+            );
+            assert!(
+                Path::new(&written).is_file(),
+                "{format:?}: {} must exist on disk after the batch",
+                written
+            );
+            let bytes = result.output_bytes.unwrap_or_else(|| {
+                panic!("{format:?}: {} came back without a byte count", result.path)
+            });
+            assert!(bytes > 0, "{format:?}: {} is empty", written);
+            assert_eq!(
+                bytes,
+                file_len(Path::new(&written)),
+                "{format:?}: {} must record the file it wrote",
+                written
+            );
+
+            let expected_dims = if index == 0 { (40, 30) } else { (160, 120) };
+            assert_eq!(
+                (result.width, result.height),
+                (Some(expected_dims.0), Some(expected_dims.1)),
+                "{format:?}: {} must record its output dimensions as {}x{} (the multi-frame TIFF keeps page 1)",
+                result.path,
+                expected_dims.0,
+                expected_dims.1
+            );
+        }
+
+        // No failure may leave a file behind: neither the numbering-free target
+        // nor any other file besides the two successes.
+        for stem in ["truncated", "garbage"] {
+            let target = out
+                .join("queue")
+                .join(format!("{stem}.{}", format.extension()));
+            assert!(
+                !target.exists(),
+                "{format:?}: a failed conversion wrote {}; a decode failure must not create output",
+                target.display()
+            );
+        }
+
+        let expected_successes = {
+            let mut paths = vec![
+                out.join("queue")
+                    .join(format!("good.{}", format.extension())),
+                out.join("queue")
+                    .join(format!("multipage.{}", format.extension())),
+            ];
+            paths.sort();
+            paths
+        };
+        assert_eq!(
+            files_under(&out),
+            expected_successes,
+            "{format:?}: exactly the two successes may write files under {}",
+            out.display()
+        );
+
+        for result in &outcome.results {
+            if let Some(written) = &result.output_path {
+                assert!(
+                    expected_successes.contains(&PathBuf::from(written)),
+                    "{format:?}: {} names {} as its output, which is not one of the two expected successes",
+                    result.path,
+                    written
+                );
+            }
+        }
+
+        println!(
+            "{format:?}: 4 results in item order — good.png + multipage.tiff succeeded, \
+             truncated.jpg + garbage.png failed readably, no failure output files"
+        );
+    }
+}
+
 #[test]
 fn batch_can_be_cancelled_before_it_starts() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -1530,6 +1766,590 @@ fn batch_emits_one_progress_event_per_file() {
             event.path, event.outcome.path
         );
     }
+}
+
+/// A mid-batch cancellation must leave a contiguous prefix of decided items on
+/// disk whose file set matches the report exactly: no hole, no stray file, no
+/// temp file, and every claimed output decodable.
+///
+/// The interleaving is not asserted: the test only requires `0 < k < 60` and
+/// holds for any `k` the workers happen to reach.
+#[test]
+fn cancelled_batch_leaves_a_contiguous_prefix_and_matching_files() {
+    const TOTAL: usize = 60;
+    // Flip the flag on this event. Prefix events arrive in queue order, so this
+    // is the fifth decided item; the remaining items are cancelled.
+    const CANCEL_AT: usize = 5;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let source_root = temp.path().join("queue");
+    let out = temp.path().join("out");
+
+    let sources: Vec<PathBuf> = (0..TOTAL)
+        .map(|index| {
+            write_noisy_png(
+                &source_root.join(format!("shot-{index:02}.png")),
+                320,
+                240,
+                index as u64,
+            )
+        })
+        .collect();
+
+    let canonical_root = source_root.canonicalize().expect("canonical source folder");
+    let items: Vec<ConvertItem> = sources
+        .iter()
+        .enumerate()
+        .map(|(index, source)| {
+            convert_item(
+                source,
+                Some(&canonical_root),
+                Some(&format!("shot-{index:02}.png")),
+            )
+        })
+        .collect();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_from_progress = Arc::clone(&cancel);
+    let convert_settings = settings(OutputFormat::Jpeg, Quality::High, Some(&out), false);
+
+    let started = std::time::Instant::now();
+    let outcome = convert_all(&items, &convert_settings, cancel, move |event| {
+        if event.completed == CANCEL_AT {
+            cancel_from_progress.store(true, Ordering::Relaxed);
+        }
+    });
+    let elapsed = started.elapsed();
+
+    assert!(
+        outcome.cancelled,
+        "the progress callback set the flag, so the batch must report cancellation"
+    );
+    assert_eq!(
+        outcome.results.len(),
+        TOTAL,
+        "every queued file must still produce one result, got {:?}",
+        outcome
+            .results
+            .iter()
+            .map(|result| &result.path)
+            .collect::<Vec<_>>()
+    );
+
+    // Ordered commit keeps the rows in queue order even though encoding runs in
+    // parallel.
+    for (index, result) in outcome.results.iter().enumerate() {
+        assert_eq!(
+            result.path,
+            path_string(&sources[index]),
+            "result {index} must belong to queue item {index}"
+        );
+    }
+
+    // The first cancelled index; everything before it really ran, everything
+    // from it on was discarded.
+    let k = outcome
+        .results
+        .iter()
+        .position(|result| result.cancelled)
+        .unwrap_or_else(|| {
+            panic!(
+                "the flag was set at completed == {CANCEL_AT}, yet no result is cancelled: {:?}",
+                outcome
+                    .results
+                    .iter()
+                    .map(|result| (&result.path, result.cancelled))
+                    .collect::<Vec<_>>()
+            )
+        });
+    assert!(
+        k > 0 && k < TOTAL,
+        "a cancellation observed mid-batch must leave 0 < k < {TOTAL}, got k = {k}"
+    );
+
+    for result in &outcome.results[..k] {
+        assert!(
+            !result.cancelled,
+            "{} is inside the processed prefix and must not be cancelled",
+            result.path
+        );
+        assert_eq!(
+            result.error, None,
+            "{} is a valid PNG and must convert without an error",
+            result.path
+        );
+        assert!(
+            result.output_path.is_some(),
+            "{} is inside the processed prefix, so it must claim an output path",
+            result.path
+        );
+    }
+
+    for result in &outcome.results[k..] {
+        assert!(
+            result.cancelled,
+            "{} sits after k = {k} and must be cancelled",
+            result.path
+        );
+        assert_eq!(
+            result.error, None,
+            "{} was cancelled, so it must not report an error",
+            result.path
+        );
+        assert_eq!(
+            result.output_path, None,
+            "{} was cancelled, so it must not claim an output path",
+            result.path
+        );
+        assert_eq!(
+            result.output_bytes, None,
+            "{} was cancelled, so it must not claim written bytes",
+            result.path
+        );
+    }
+
+    let mut claimed: Vec<PathBuf> = outcome.results[..k]
+        .iter()
+        .map(|result| {
+            PathBuf::from(
+                result
+                    .output_path
+                    .as_deref()
+                    .unwrap_or_else(|| panic!("{} has no output path", result.path)),
+            )
+        })
+        .collect();
+    claimed.sort();
+
+    // Exact set equality: a written-but-unreported file, a reported-but-missing
+    // file, and a leftover `.hic-*.part` all fail here.
+    let on_disk = files_under(&out);
+    assert_eq!(
+        on_disk,
+        claimed,
+        "the files under {} must be exactly the outputs claimed by results[0..{k}]",
+        out.display()
+    );
+
+    let mut decoded = 0;
+    for path in &on_disk {
+        let image = image::open(path)
+            .unwrap_or_else(|err| panic!("{} does not re-decode: {err}", path.display()));
+        assert_eq!(
+            (image.width(), image.height()),
+            (320, 240),
+            "{} must re-decode at the 320x240 it was written from",
+            path.display()
+        );
+        decoded += 1;
+    }
+    assert_eq!(
+        decoded, k,
+        "every one of the {k} claimed outputs must decode, but {decoded} did"
+    );
+
+    println!(
+        "cancelled batch: k = {k} of {TOTAL} processed, {decoded} outputs decoded, \
+         {} files under the output folder, {elapsed:?} wall-clock",
+        on_disk.len()
+    );
+}
+
+/// An escaping `relative` must fail its own item and write nothing outside the
+/// chosen output folder, while a good neighbour still converts.
+#[test]
+fn batch_outputs_never_escape_the_output_folder() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let source_root = temp.path().join("queue");
+    let out = temp.path().join("out");
+    // Writable, and outside the chosen output folder: exactly the path the
+    // absolute `relative` aims at.
+    let outside = temp.path().join("outside").join("x.png");
+
+    let parent_escape = write_png(&source_root.join("parent.png"), 40, 30);
+    let absolute_escape = write_png(&source_root.join("absolute.png"), 40, 30);
+    let good = write_png(&source_root.join("good.png"), 40, 30);
+
+    let canonical_root = source_root.canonicalize().expect("canonical source folder");
+    let absolute_relative = path_string(&outside);
+    let items = vec![
+        convert_item(&parent_escape, Some(&canonical_root), Some("../escape.png")),
+        convert_item(
+            &absolute_escape,
+            Some(&canonical_root),
+            Some(&absolute_relative),
+        ),
+        convert_item(&good, Some(&canonical_root), Some("good.png")),
+    ];
+
+    let convert_settings = settings(OutputFormat::Jpeg, Quality::High, Some(&out), false);
+    let outcome = convert_all(
+        &items,
+        &convert_settings,
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    );
+
+    assert!(
+        !outcome.cancelled,
+        "two rejected paths are not a cancellation, so the batch must not report one"
+    );
+    assert_eq!(
+        outcome.results.len(),
+        items.len(),
+        "every queued file must produce exactly one result, got {:?}",
+        outcome
+            .results
+            .iter()
+            .map(|result| &result.path)
+            .collect::<Vec<_>>()
+    );
+
+    for (index, result) in outcome.results.iter().enumerate() {
+        assert_eq!(
+            result.path, items[index].path,
+            "result {index} must belong to queue item {index}"
+        );
+    }
+
+    let escaping: [(usize, &str); 2] = [(0, "../escape.png"), (1, absolute_relative.as_str())];
+    for (index, relative) in escaping {
+        let result = &outcome.results[index];
+        assert!(
+            !result.cancelled,
+            "{} was rejected, not cancelled",
+            result.path
+        );
+        let expected = format!("invalid output path: \"{relative}\" leaves the output folder");
+        assert_eq!(
+            result.error.as_deref(),
+            Some(expected.as_str()),
+            "{} must fail with the documented escape message",
+            result.path
+        );
+        assert_eq!(
+            result.output_path, None,
+            "{} escaped the output folder, so it must not claim an output path",
+            result.path
+        );
+        assert_eq!(
+            result.output_bytes, None,
+            "{} escaped the output folder, so it must not claim written bytes",
+            result.path
+        );
+    }
+
+    let good_result = &outcome.results[2];
+    assert_eq!(
+        good_result.error, None,
+        "good.png must convert despite its escaping neighbours; got {:?}",
+        good_result.error
+    );
+    assert!(!good_result.cancelled, "good.png must not be cancelled");
+    let good_output = out.join("queue").join("good.jpg");
+    assert_eq!(
+        good_result.output_path.as_deref(),
+        Some(good_output.to_string_lossy().as_ref()),
+        "good.png must mirror into the output folder"
+    );
+    let decoded = image::open(&good_output).unwrap_or_else(|err| {
+        panic!(
+            "{} must exist and re-decode after the batch: {err}",
+            good_output.display()
+        )
+    });
+    assert_eq!(
+        (decoded.width(), decoded.height()),
+        (40, 30),
+        "the good output must re-decode at the source dimensions"
+    );
+
+    // The exact outside file must not exist, and nothing at all may appear
+    // outside the output folder except the queued sources.
+    assert!(
+        !outside.exists(),
+        "the absolute relative wrote {}, which is outside the output folder",
+        outside.display()
+    );
+    assert!(
+        !outside.parent().map(Path::exists).unwrap_or(false),
+        "the batch created a folder outside the output folder"
+    );
+
+    let outside_the_output: Vec<PathBuf> = files_under(temp.path())
+        .into_iter()
+        .filter(|path| !path.starts_with(&out))
+        .collect();
+    let mut expected_inputs = vec![parent_escape, absolute_escape, good];
+    expected_inputs.sort();
+    assert_eq!(
+        outside_the_output,
+        expected_inputs,
+        "nothing outside {} may be created or changed by the batch",
+        out.display()
+    );
+
+    assert_eq!(
+        files_under(&out),
+        vec![good_output],
+        "the output folder must hold exactly the good item's output"
+    );
+}
+
+/// One bad file among a thousand must fail alone: a 1,003-item queue with the
+/// corrupt inputs pinned at indices 250, 500, and 750 produces exactly those
+/// three failures, in queue order, while the other 1,000 items write normally.
+///
+/// The good sources are 1,000 distinct 8x8 PNGs (the noise generator seeded per
+/// index), which keeps the batch cheap but real. Only five outputs are decoded:
+/// the file-set check already proves every claimed output exists, and decoding
+/// all 1,000 would make this a timing test.
+#[test]
+fn one_bad_file_among_a_thousand_fails_alone() {
+    const GOOD: usize = 1_000;
+    const TOTAL: usize = 1_003;
+    // Queue index and the corrupt source pinned there, in queue order.
+    const CORRUPT: [(usize, &str); 3] = [
+        (250, "truncated.jpg"),
+        (500, "garbage.png"),
+        (750, "broken.heic"),
+    ];
+    // Cheap decodability samples: good items immediately before each corrupt
+    // one, plus the first and last queue entries.
+    const SAMPLED: [usize; 5] = [0, 249, 499, 749, 999];
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let source_root = temp.path().join("queue");
+    let out = temp.path().join("out");
+
+    // Distinct per index: the fixed seed makes every run byte-identical while
+    // the pixels (and so the written JPEGs) differ from source to source.
+    let good: Vec<PathBuf> = (0..GOOD)
+        .map(|index| {
+            write_noisy_png(
+                &source_root.join(format!("good-{index:04}.png")),
+                8,
+                8,
+                index as u64,
+            )
+        })
+        .collect();
+
+    // The two committed corrupt fixtures plus the "ASCII named `.heic`" case the
+    // seam documents: a few bytes of plain text, no image data at all.
+    let corrupt: Vec<PathBuf> = CORRUPT
+        .iter()
+        .map(|(_, name)| match *name {
+            "truncated.jpg" => copy_fixture("truncated.jpg", &source_root.join(name)),
+            "garbage.png" => copy_fixture("garbage.png", &source_root.join(name)),
+            "broken.heic" => write_file(&source_root.join(name), b"not a heic container\n"),
+            other => panic!("unexpected corrupt fixture {other}"),
+        })
+        .collect();
+
+    // Interleave the two lists so each corrupt source lands exactly where the
+    // acceptance criterion pins it.
+    let canonical_root = source_root.canonicalize().expect("canonical source folder");
+    let mut items: Vec<ConvertItem> = Vec::with_capacity(TOTAL);
+    let mut next_good = 0;
+    for index in 0..TOTAL {
+        let corrupt_slot = CORRUPT.iter().position(|(pinned, _)| *pinned == index);
+        let source = match corrupt_slot {
+            Some(slot) => &corrupt[slot],
+            None => {
+                let source = &good[next_good];
+                next_good += 1;
+                source
+            }
+        };
+        let relative = source
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| panic!("{} has no file name", source.display()));
+        items.push(convert_item(source, Some(&canonical_root), Some(&relative)));
+    }
+    assert_eq!(
+        next_good, GOOD,
+        "the queue must use every generated source exactly once"
+    );
+    assert_eq!(
+        items.len(),
+        TOTAL,
+        "the queue must hold {GOOD} good sources plus the three corrupt ones"
+    );
+
+    let convert_settings = settings(OutputFormat::Jpeg, Quality::Balanced, Some(&out), false);
+    let started = std::time::Instant::now();
+    let outcome = convert_all(
+        &items,
+        &convert_settings,
+        Arc::new(AtomicBool::new(false)),
+        |_| {},
+    );
+    let elapsed = started.elapsed();
+
+    assert!(
+        !outcome.cancelled,
+        "no cancellation was requested, so the batch must not report one"
+    );
+    assert_eq!(
+        outcome.results.len(),
+        TOTAL,
+        "every queued file must produce exactly one result even when three neighbours fail"
+    );
+
+    // Ordered commit keeps the rows in queue order even though encoding runs in
+    // parallel; a reordered row would fail either this loop or the pinned
+    // failure indices below.
+    for (index, result) in outcome.results.iter().enumerate() {
+        assert_eq!(
+            result.path, items[index].path,
+            "result {index} must belong to queue item {index}"
+        );
+    }
+
+    let failed: Vec<usize> = outcome
+        .results
+        .iter()
+        .enumerate()
+        .filter(|(_, result)| result.error.is_some())
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(
+        failed,
+        CORRUPT.iter().map(|(index, _)| *index).collect::<Vec<_>>(),
+        "exactly the three pinned corrupt items may fail, got {:?}",
+        outcome
+            .results
+            .iter()
+            .enumerate()
+            .filter(|(_, result)| result.error.is_some())
+            .map(|(index, result)| (index, &result.path))
+            .collect::<Vec<_>>()
+    );
+
+    for (position, (index, name)) in CORRUPT.iter().enumerate() {
+        let result = &outcome.results[*index];
+        assert_eq!(
+            result.path,
+            path_string(&corrupt[position]),
+            "{name} must sit at queue index {index}"
+        );
+        assert!(
+            !result.cancelled,
+            "{name} failed to decode, which is not a cancellation"
+        );
+        let error = result
+            .error
+            .as_deref()
+            .unwrap_or_else(|| panic!("{name} is corrupt and must report an error"));
+        assert!(
+            !error.trim().is_empty(),
+            "{name} failed with an empty message; the row needs something to show"
+        );
+        assert_eq!(
+            result.output_path, None,
+            "{name} failed, so it must not claim an output path"
+        );
+        assert_eq!(
+            result.output_bytes, None,
+            "{name} failed, so it must not claim written bytes"
+        );
+    }
+
+    let written: Vec<&FileOutcome> = outcome
+        .results
+        .iter()
+        .filter(|result| result.output_path.is_some())
+        .collect();
+    assert_eq!(
+        written.len(),
+        GOOD,
+        "the {GOOD} good sources must each claim an output, got {}: {:?}",
+        written.len(),
+        outcome
+            .results
+            .iter()
+            .map(|result| (&result.path, &result.error))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        outcome
+            .results
+            .iter()
+            .filter(|result| result.error.is_none())
+            .count(),
+        GOOD,
+        "exactly the {GOOD} good sources may report no error"
+    );
+    for result in &written {
+        assert_eq!(
+            result.error, None,
+            "{} claims an output path and must not also report an error",
+            result.path
+        );
+    }
+
+    // Exact set equality also rules out a stray `.hic-*.part` temp file: it
+    // would either add an entry or displace a claimed output.
+    let on_disk = files_under(&out);
+    let mut claimed: Vec<PathBuf> = written
+        .iter()
+        .map(|result| {
+            PathBuf::from(
+                result
+                    .output_path
+                    .as_deref()
+                    .unwrap_or_else(|| panic!("{} has no output path", result.path)),
+            )
+        })
+        .collect();
+    claimed.sort();
+    assert_eq!(
+        on_disk,
+        claimed,
+        "the files under {} must be exactly the outputs claimed by the {GOOD} successes",
+        out.display()
+    );
+    assert_eq!(
+        on_disk.len(),
+        GOOD,
+        "the output folder must hold exactly {GOOD} regular files, got {:?}",
+        on_disk
+    );
+    let leftovers: Vec<&PathBuf> = on_disk
+        .iter()
+        .filter(|path| path.to_string_lossy().ends_with(".part"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "a write must not leave a `.part` temp file behind, found {leftovers:?}"
+    );
+
+    // Decode only the samples: each must be a real 8x8 JPEG, not a truncated
+    // or empty file that merely exists.
+    for index in SAMPLED {
+        let path = outcome.results[index]
+            .output_path
+            .as_deref()
+            .unwrap_or_else(|| panic!("sample index {index} has no output path"));
+        let decoded = image::open(path).unwrap_or_else(|err| {
+            panic!("sample index {index} ({path}) does not re-decode: {err}")
+        });
+        assert_eq!(
+            (decoded.width(), decoded.height()),
+            (8, 8),
+            "sample index {index} ({path}) must re-decode at the 8x8 source size"
+        );
+    }
+
+    println!(
+        "thousand-file batch: {} results / {} failed / {} written, {} files under the output folder, {elapsed:?} wall-clock",
+        outcome.results.len(),
+        failed.len(),
+        written.len(),
+        on_disk.len()
+    );
 }
 
 #[test]

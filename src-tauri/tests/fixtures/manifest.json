@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "corner_tolerance": 8,
   "fixtures": [
     {
@@ -7,17 +7,27 @@
       "kind": "png",
       "tags": ["format-matrix"],
       "about": "Plain 8-bit RGB PNG, 40x30, quadrant colors.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
       "bytes": 216,
       "sha256": "91d70bc735751dcabeddc3a4a4ecb02bdcb5d20074eca1e3f48314314e303e96",
       "bit_depth": 8,
       "orientation": null,
       "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
       "decoded": {
         "width": 40,
         "height": 30,
         "color": "Rgb8",
         "corners": [[224,32,32,255],[32,192,32,255],[32,64,224,255],[240,240,240,255]]
       },
+      "expected": null,
+      "defect": null,
       "png_output": { "width": 40, "height": 30, "color": "Rgb8" },
       "jpeg_output": { "width": 40, "height": 30, "corners": null },
       "error": null
@@ -27,17 +37,27 @@
       "kind": "png",
       "tags": ["format-matrix","alpha"],
       "about": "RGBA PNG, 40x30, with a transparent bottom-right quadrant; proves alpha survives PNG decode and composites onto white for JPEG output.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
       "bytes": 202,
       "sha256": "670d708ee76ea33a2071051788bce399ff9dbfc8fa0b5a3a46c3468345ffa44c",
       "bit_depth": 8,
       "orientation": null,
       "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
       "decoded": {
         "width": 40,
         "height": 30,
         "color": "Rgba8",
         "corners": [[224,32,32,255],[32,192,32,255],[32,64,224,255],[0,0,0,0]]
       },
+      "expected": null,
+      "defect": null,
       "png_output": { "width": 40, "height": 30, "color": "Rgba8" },
       "jpeg_output": { "width": 40, "height": 30, "corners": [[224,32,32],[32,192,32],[32,64,224],[255,255,255]] },
       "error": null
@@ -47,17 +67,27 @@
       "kind": "png",
       "tags": ["format-matrix","grayscale"],
       "about": "8-bit grayscale PNG, 40x30, four gray levels; proves grayscale decode and that PNG output stays grayscale.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
       "bytes": 181,
       "sha256": "b70100dcbcfe8026c58f9f9999de6f827b92928d14879fe049b7a9e92ef84f25",
       "bit_depth": 8,
       "orientation": null,
       "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
       "decoded": {
         "width": 40,
         "height": 30,
         "color": "L8",
         "corners": [[32,32,32,255],[96,96,96,255],[160,160,160,255],[224,224,224,255]]
       },
+      "expected": null,
+      "defect": null,
       "png_output": { "width": 40, "height": 30, "color": "L8" },
       "jpeg_output": { "width": 40, "height": 30, "corners": null },
       "error": null
@@ -67,17 +97,27 @@
       "kind": "png",
       "tags": ["format-matrix","high-bit-depth"],
       "about": "16-bit RGB PNG, 40x30, quadrant colors; proves 16-bit PNG decode and the 16-bit-to-8-bit PNG output normalization.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
       "bytes": 244,
       "sha256": "7374830f7730e72d7a4441b4cbfb4c9da2cb665f030b1b0ecd2e2837be99c28a",
       "bit_depth": 16,
       "orientation": null,
       "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
       "decoded": {
         "width": 40,
         "height": 30,
         "color": "Rgb16",
         "corners": [[224,32,32,255],[32,192,32,255],[32,64,224,255],[240,240,240,255]]
       },
+      "expected": null,
+      "defect": null,
       "png_output": { "width": 40, "height": 30, "color": "Rgb8" },
       "jpeg_output": { "width": 40, "height": 30, "corners": null },
       "error": null
@@ -87,17 +127,27 @@
       "kind": "gif",
       "tags": ["format-matrix","animated-gif"],
       "about": "Animated GIF, 40x30, three uniform frames (red, green, blue); proves only the first frame is decoded.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
       "bytes": 213,
       "sha256": "1a0787cf51bc442fb3e248e30c06e23d4dea9cf3c92d354bb1143aaab244d12c",
       "bit_depth": 8,
       "orientation": null,
       "animation_frames": 3,
+      "icc_profile": null,
+      "capture": null,
       "decoded": {
         "width": 40,
         "height": 30,
         "color": "Rgba8",
         "corners": [[224,32,32,255],[224,32,32,255],[224,32,32,255],[224,32,32,255]]
       },
+      "expected": null,
+      "defect": null,
       "png_output": { "width": 40, "height": 30, "color": "Rgba8" },
       "jpeg_output": { "width": 40, "height": 30, "corners": null },
       "error": null
@@ -107,17 +157,27 @@
       "kind": "webp",
       "tags": ["format-matrix"],
       "about": "Lossy WebP, 40x30, quadrant colors; proves the WebP decode path.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
       "bytes": 214,
       "sha256": "b8b718074250f0f1c71210f9430d57c3c654d06c65350f6403a8540da02ea1a2",
       "bit_depth": 8,
       "orientation": null,
       "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
       "decoded": {
         "width": 40,
         "height": 30,
         "color": "Rgb8",
         "corners": [[224,32,32,255],[32,192,32,255],[32,64,224,255],[240,240,240,255]]
       },
+      "expected": null,
+      "defect": null,
       "png_output": { "width": 40, "height": 30, "color": "Rgb8" },
       "jpeg_output": { "width": 40, "height": 30, "corners": null },
       "error": null
@@ -127,19 +187,59 @@
       "kind": "tiff",
       "tags": ["format-matrix"],
       "about": "TIFF, 40x30, quadrant colors; proves the TIFF decode path.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
       "bytes": 338,
       "sha256": "efbcd18a9dc9b2abed9964683597819cf0208a1c3be9aae90df939c881502093",
       "bit_depth": 8,
       "orientation": null,
       "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
       "decoded": {
         "width": 40,
         "height": 30,
         "color": "Rgb8",
         "corners": [[224,32,32,255],[32,192,32,255],[32,64,224,255],[240,240,240,255]]
       },
+      "expected": null,
+      "defect": null,
       "png_output": { "width": 40, "height": 30, "color": "Rgb8" },
       "jpeg_output": { "width": 40, "height": 30, "corners": null },
+      "error": null
+    },
+    {
+      "file": "multipage.tiff",
+      "kind": "tiff",
+      "tags": ["format-matrix","multi-frame-tiff"],
+      "about": "Two-page 160x120 8-bit Zip TIFF (page 1 red, page 2 blue); the app converts page 1 deterministically, which the multi-frame policy (PM decision, 2026-11-20) keeps, so the former defect is resolved.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing and heif-enc",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
+      "bytes": 1134,
+      "sha256": "3fbf8faa5b6d6e57c5a93021d0d207ae6cd7e9dc0f8d0dd25f6ba846c46909ac",
+      "bit_depth": 8,
+      "orientation": null,
+      "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
+      "decoded": {
+        "width": 160,
+        "height": 120,
+        "color": "Rgb8",
+        "corners": [[224,32,32,255],[224,32,32,255],[224,32,32,255],[224,32,32,255]]
+      },
+      "expected": null,
+      "defect": null,
+      "png_output": { "width": 160, "height": 120, "color": "Rgb8" },
+      "jpeg_output": { "width": 160, "height": 120, "corners": null },
       "error": null
     },
     {
@@ -147,17 +247,27 @@
       "kind": "bmp",
       "tags": ["format-matrix"],
       "about": "24-bit BMP, 40x30, quadrant colors; proves the BMP decode path.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
       "bytes": 3654,
       "sha256": "8ae830a01670b7ee15c2ec14aa8dbd3c9ddd2e183d2096abbe27928634500d90",
       "bit_depth": 8,
       "orientation": null,
       "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
       "decoded": {
         "width": 40,
         "height": 30,
         "color": "Rgb8",
         "corners": [[224,32,32,255],[32,192,32,255],[32,64,224,255],[240,240,240,255]]
       },
+      "expected": null,
+      "defect": null,
       "png_output": { "width": 40, "height": 30, "color": "Rgb8" },
       "jpeg_output": { "width": 40, "height": 30, "corners": null },
       "error": null
@@ -167,17 +277,27 @@
       "kind": "heic",
       "tags": ["format-matrix"],
       "about": "8-bit HEIC, 40x30, quadrant colors; proves the HEIC decode path and 8-bit container handling.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
       "bytes": 560,
       "sha256": "d587fa84c312bba09b8ae02c3201774596d5e1b3254f66c5d11039effb2fb6f1",
       "bit_depth": 8,
       "orientation": null,
       "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
       "decoded": {
         "width": 40,
         "height": 30,
         "color": "Rgb8",
         "corners": [[224,32,32,255],[32,192,32,255],[32,64,224,255],[240,240,240,255]]
       },
+      "expected": null,
+      "defect": null,
       "png_output": { "width": 40, "height": 30, "color": "Rgb8" },
       "jpeg_output": { "width": 40, "height": 30, "corners": null },
       "error": null
@@ -187,17 +307,57 @@
       "kind": "heic",
       "tags": ["high-bit-depth"],
       "about": "12-bit HEIC, 40x30, quadrant colors; proves high-bit-depth HEIC decodes to 16-bit pixels and PNG output normalizes to 8-bit.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
       "bytes": 553,
       "sha256": "431d40f990fc2e6b793c027b6f07e85c88e269bd3b258f18f9723b5ffc12fd63",
       "bit_depth": 12,
       "orientation": null,
       "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
       "decoded": {
         "width": 40,
         "height": 30,
         "color": "Rgb16",
         "corners": [[224,32,32,255],[32,192,32,255],[32,64,224,255],[240,240,240,255]]
       },
+      "expected": null,
+      "defect": null,
+      "png_output": { "width": 40, "height": 30, "color": "Rgb8" },
+      "jpeg_output": { "width": 40, "height": 30, "corners": null },
+      "error": null
+    },
+    {
+      "file": "deep10.heic",
+      "kind": "heic",
+      "tags": ["high-bit-depth","ten-bit-heic"],
+      "about": "10-bit HEIC, 40x30, quadrant colors, encoded from deep16.png with `heif-enc -b 10`; proves a 10-bit HEVC profile decodes to a 16-bit image with the palette corners intact.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing and heif-enc",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
+      "bytes": 559,
+      "sha256": "e169a8e6390b36f272424bfec45d1cb92e5c95d29be0b453a45fe60f374c78dc",
+      "bit_depth": 10,
+      "orientation": null,
+      "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
+      "decoded": {
+        "width": 40,
+        "height": 30,
+        "color": "Rgb16",
+        "corners": [[225,31,34,255],[32,193,31,255],[32,64,224,255],[240,240,240,255]]
+      },
+      "expected": null,
+      "defect": null,
       "png_output": { "width": 40, "height": 30, "color": "Rgb8" },
       "jpeg_output": { "width": 40, "height": 30, "corners": null },
       "error": null
@@ -207,17 +367,27 @@
       "kind": "heic",
       "tags": ["multi-image-heic"],
       "about": "Two-image HEIC: primary is the 40x30 quadrant image, second image is 20x15 black. Product contract: the primary image is converted and auxiliaries are ignored.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
       "bytes": 690,
       "sha256": "5150fc1534d3eea4fa4b1076fc2f5f32421ddf53853e335f4e4c1ea04f6d5032",
       "bit_depth": 8,
       "orientation": null,
       "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
       "decoded": {
         "width": 40,
         "height": 30,
         "color": "Rgb8",
         "corners": [[224,32,32,255],[32,192,32,255],[32,64,224,255],[240,240,240,255]]
       },
+      "expected": null,
+      "defect": null,
       "png_output": { "width": 40, "height": 30, "color": "Rgb8" },
       "jpeg_output": { "width": 40, "height": 30, "corners": null },
       "error": null
@@ -227,19 +397,209 @@
       "kind": "heic",
       "tags": ["heic-rotation"],
       "about": "HEIC with an irot container rotation, decoded 120x160, corners B R W G; proves libheif applies the container rotation so output is upright.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
       "bytes": 634,
       "sha256": "9818672eeb8a83a91c72905252a4b57396c57368eca67ba2c2af814572028e54",
       "bit_depth": 8,
       "orientation": null,
       "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
       "decoded": {
         "width": 120,
         "height": 160,
         "color": "Rgb8",
         "corners": [[32,64,224,255],[224,32,32,255],[240,240,240,255],[32,192,32,255]]
       },
+      "expected": null,
+      "defect": null,
       "png_output": { "width": 120, "height": 160, "color": "Rgb8" },
       "jpeg_output": { "width": 120, "height": 160, "corners": null },
+      "error": null
+    },
+    {
+      "file": "container-exif-rotate.heic",
+      "kind": "heic",
+      "tags": ["container-and-exif","heic-rotation"],
+      "about": "HEIC carrying both a 270-degree ccw irot container rotation and EXIF Orientation 6; libheif decodes 30x40 upright (TL blue, TR red, BL white, BR green). Proves the container transform wins, so applying EXIF as well would turn the file twice.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; heif-enc -q 90 from the EXIF-tagged orientation-6.jpg (ImageMagick 7 drawing)",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
+      "bytes": 843,
+      "sha256": "b816af0865ffa6f8ee4c9261bbb2a19d6e0f73c444d14f8b1c5be14c2e37b53e",
+      "bit_depth": 8,
+      "orientation": 6,
+      "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
+      "decoded": {
+        "width": 30,
+        "height": 40,
+        "color": "Rgb8",
+        "corners": [[32,64,224,255],[224,32,32,255],[240,240,240,255],[32,192,32,255]]
+      },
+      "expected": null,
+      "defect": null,
+      "png_output": { "width": 30, "height": 40, "color": "Rgb8" },
+      "jpeg_output": { "width": 30, "height": 40, "corners": [[32,64,224],[224,32,32],[240,240,240],[32,192,32]] },
+      "error": null
+    },
+    {
+      "file": "container-exif-mirror.heic",
+      "kind": "heic",
+      "tags": ["container-and-exif","heic-rotation"],
+      "about": "HEIC carrying both a horizontal imir container mirror and EXIF Orientation 2; libheif decodes 40x30 already mirrored (TL green, TR red, BL white, BR blue). A second EXIF flip would restore the source layout, so the recorded corners pin the precedence rule for mirroring.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; heif-enc -q 90 from the EXIF-tagged orientation-2.jpg (ImageMagick 7 drawing)",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
+      "bytes": 843,
+      "sha256": "94f112ca2fa0ff5997bb83f43278f129990371fb38c6ce3d78c615596551cd5a",
+      "bit_depth": 8,
+      "orientation": 2,
+      "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
+      "decoded": {
+        "width": 40,
+        "height": 30,
+        "color": "Rgb8",
+        "corners": [[32,192,32,255],[224,32,32,255],[240,240,240,255],[32,64,224,255]]
+      },
+      "expected": null,
+      "defect": null,
+      "png_output": { "width": 40, "height": 30, "color": "Rgb8" },
+      "jpeg_output": { "width": 40, "height": 30, "corners": [[32,192,32],[224,32,32],[240,240,240],[32,64,224]] },
+      "error": null
+    },
+    {
+      "file": "deep10-rotated.heic",
+      "kind": "heic",
+      "tags": ["ten-bit-heic","heic-rotation"],
+      "about": "10-bit HEIC with a 270-degree ccw irot container rotation, encoded from deep16.png with `heif-enc -b 10 --rotate-cw 90`; decodes 30x40 Rgb16 (TL blue, TR red, BL white, BR green), so the container rotation keeps the 16-bit samples and truncates nothing.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; heif-enc -b 10 --rotate-cw 90 from deep16.png (ImageMagick 7 drawing)",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
+      "bytes": 569,
+      "sha256": "5db1c6f7140eea3e509afd227ee96a9f1d8733cfc824cd0229ec91fd10d7d223",
+      "bit_depth": 10,
+      "orientation": null,
+      "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
+      "decoded": {
+        "width": 30,
+        "height": 40,
+        "color": "Rgb16",
+        "corners": [[32,64,224,255],[224,32,32,255],[240,240,240,255],[32,192,32,255]]
+      },
+      "expected": null,
+      "defect": null,
+      "png_output": { "width": 30, "height": 40, "color": "Rgb8" },
+      "jpeg_output": { "width": 30, "height": 40, "corners": [[32,64,224],[224,32,32],[240,240,240],[32,192,32]] },
+      "error": null
+    },
+    {
+      "file": "exif-orientation.heic",
+      "kind": "heic",
+      "tags": ["exif-orientation","exif-only-heic"],
+      "about": "HEIC carrying EXIF Orientation 6 and no container transform; a correct decode applies the tag and produces 30x40 upright (TL blue, TR red, BL white, BR green), proving the EXIF-only orientation path.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing and heif-enc",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
+      "bytes": 833,
+      "sha256": "b6af47f1d338f9f307d7fc0e4a2a70fd5ec2500ce9491a70f95f1d88e9703804",
+      "bit_depth": 8,
+      "orientation": 6,
+      "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
+      "decoded": {
+        "width": 30,
+        "height": 40,
+        "color": "Rgb8",
+        "corners": [[32,65,224,255],[224,31,32,255],[240,240,240,255],[32,192,32,255]]
+      },
+      "expected": null,
+      "defect": null,
+      "png_output": { "width": 30, "height": 40, "color": "Rgb8" },
+      "jpeg_output": { "width": 30, "height": 40, "corners": [[32,65,224],[224,31,32],[240,240,240],[32,192,32]] },
+      "error": null
+    },
+    {
+      "file": "aux-transform-exif.heic",
+      "kind": "heic",
+      "tags": ["transform-binding","auxiliary-transform"],
+      "about": "Two-image HEIC whose primary relies on EXIF Orientation 6 while the 14x20 thumbnail carries the container irot 270; proves an auxiliary item's transform does not suppress the primary's rotation. Decodes 30x40 upright (TL blue, TR red, BL white, BR green).",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; heif-enc --rotate-cw 90 -t 20 of orientation-1.jpg, EXIF patched 1 to 6 by patch-exif-orientation.py, then the primary's irot association removed by patch-heic-transform.py aux-only",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
+      "bytes": 1185,
+      "sha256": "d5f245755f11879e0f5505828055dd77855260c6501bbb685486802fa7683f2d",
+      "bit_depth": 8,
+      "orientation": 6,
+      "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
+      "decoded": {
+        "width": 30,
+        "height": 40,
+        "color": "Rgb8",
+        "corners": [[32,65,224,255],[224,31,32,255],[240,240,240,255],[32,192,32,255]]
+      },
+      "expected": null,
+      "defect": null,
+      "png_output": { "width": 30, "height": 40, "color": "Rgb8" },
+      "jpeg_output": { "width": 30, "height": 40, "corners": [[32,65,224],[224,31,32],[240,240,240],[32,192,32]] },
+      "error": null
+    },
+    {
+      "file": "identity-irot-exif.heic",
+      "kind": "heic",
+      "tags": ["transform-binding","identity-transform"],
+      "about": "HEIC whose primary carries an identity irot (angle 0) alongside EXIF Orientation 6; proves an identity transform does not suppress the tag. Decodes 30x40 upright (TL blue, TR red, BL white, BR green).",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; heif-enc --rotate-cw 90 -t 20 of orientation-1.jpg, EXIF patched 1 to 6 by patch-exif-orientation.py, then the irot angle rewritten 270 to 0 by patch-heic-transform.py identity",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
+      "bytes": 1186,
+      "sha256": "7f46a3373457137910ce73ce20827e80a71712c51ebba00470c973decd87c228",
+      "bit_depth": 8,
+      "orientation": 6,
+      "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
+      "decoded": {
+        "width": 30,
+        "height": 40,
+        "color": "Rgb8",
+        "corners": [[32,65,224,255],[224,31,32,255],[240,240,240,255],[32,192,32,255]]
+      },
+      "expected": null,
+      "defect": null,
+      "png_output": { "width": 30, "height": 40, "color": "Rgb8" },
+      "jpeg_output": { "width": 30, "height": 40, "corners": [[32,65,224],[224,31,32],[240,240,240],[32,192,32]] },
       "error": null
     },
     {
@@ -247,17 +607,27 @@
       "kind": "jpeg",
       "tags": ["format-matrix","exif-orientation"],
       "about": "JPEG with EXIF orientation 1 (identity), 40x30; proves orientation 1 leaves the quadrant layout untouched.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
       "bytes": 675,
       "sha256": "d67370a1d4dece81f1852369bbc9cf54366e2ee87e97448fb30d3437f2928fc1",
       "bit_depth": 8,
       "orientation": 1,
       "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
       "decoded": {
         "width": 40,
         "height": 30,
         "color": "Rgb8",
         "corners": [[224,32,32,255],[32,192,32,255],[32,64,224,255],[240,240,240,255]]
       },
+      "expected": null,
+      "defect": null,
       "png_output": { "width": 40, "height": 30, "color": "Rgb8" },
       "jpeg_output": { "width": 40, "height": 30, "corners": null },
       "error": null
@@ -267,17 +637,27 @@
       "kind": "jpeg",
       "tags": ["format-matrix","exif-orientation"],
       "about": "JPEG with EXIF orientation 2 (mirror horizontal), 40x30, decoded corners G R W B; proves EXIF horizontal mirroring.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
       "bytes": 675,
       "sha256": "fcd297c8c01b8839ad6ae5e2b2bb47f185464bc14392567e696883956c13716c",
       "bit_depth": 8,
       "orientation": 2,
       "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
       "decoded": {
         "width": 40,
         "height": 30,
         "color": "Rgb8",
         "corners": [[32,192,32,255],[224,32,32,255],[240,240,240,255],[32,64,224,255]]
       },
+      "expected": null,
+      "defect": null,
       "png_output": { "width": 40, "height": 30, "color": "Rgb8" },
       "jpeg_output": { "width": 40, "height": 30, "corners": null },
       "error": null
@@ -287,17 +667,27 @@
       "kind": "jpeg",
       "tags": ["format-matrix","exif-orientation"],
       "about": "JPEG with EXIF orientation 3 (rotate 180), 40x30, decoded corners W B G R; proves EXIF 180-degree rotation.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
       "bytes": 675,
       "sha256": "9557144478cc4eafeb39574f43f41dfbe12494211f4a2a9117041457228e82f6",
       "bit_depth": 8,
       "orientation": 3,
       "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
       "decoded": {
         "width": 40,
         "height": 30,
         "color": "Rgb8",
         "corners": [[240,240,240,255],[32,64,224,255],[32,192,32,255],[224,32,32,255]]
       },
+      "expected": null,
+      "defect": null,
       "png_output": { "width": 40, "height": 30, "color": "Rgb8" },
       "jpeg_output": { "width": 40, "height": 30, "corners": null },
       "error": null
@@ -307,17 +697,27 @@
       "kind": "jpeg",
       "tags": ["format-matrix","exif-orientation"],
       "about": "JPEG with EXIF orientation 4 (mirror vertical), 40x30, decoded corners B W R G; proves EXIF vertical mirroring.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
       "bytes": 675,
       "sha256": "718b366de8bef8e583e0b5897c80b48998bb00ba6ae364e98b206222d8599875",
       "bit_depth": 8,
       "orientation": 4,
       "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
       "decoded": {
         "width": 40,
         "height": 30,
         "color": "Rgb8",
         "corners": [[32,64,224,255],[240,240,240,255],[224,32,32,255],[32,192,32,255]]
       },
+      "expected": null,
+      "defect": null,
       "png_output": { "width": 40, "height": 30, "color": "Rgb8" },
       "jpeg_output": { "width": 40, "height": 30, "corners": null },
       "error": null
@@ -327,17 +727,27 @@
       "kind": "jpeg",
       "tags": ["format-matrix","exif-orientation"],
       "about": "JPEG with EXIF orientation 5 (transpose), decoded 30x40, corners R B G W; proves EXIF transpose swaps the dimensions.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
       "bytes": 675,
       "sha256": "99affdaafe7174f35829abd377dd9b882283a9beb40dfc30c69267afb1240c59",
       "bit_depth": 8,
       "orientation": 5,
       "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
       "decoded": {
         "width": 30,
         "height": 40,
         "color": "Rgb8",
         "corners": [[224,32,32,255],[32,64,224,255],[32,192,32,255],[240,240,240,255]]
       },
+      "expected": null,
+      "defect": null,
       "png_output": { "width": 30, "height": 40, "color": "Rgb8" },
       "jpeg_output": { "width": 30, "height": 40, "corners": null },
       "error": null
@@ -347,17 +757,27 @@
       "kind": "jpeg",
       "tags": ["format-matrix","exif-orientation"],
       "about": "JPEG with EXIF orientation 6 (rotate 90 clockwise), decoded 30x40, corners B R W G; proves EXIF rotate-90 swaps the dimensions.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
       "bytes": 675,
       "sha256": "7f175af932ebc52022623502ae387b50b29681ecbeea1821fe768a79786aaa56",
       "bit_depth": 8,
       "orientation": 6,
       "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
       "decoded": {
         "width": 30,
         "height": 40,
         "color": "Rgb8",
         "corners": [[32,64,224,255],[224,32,32,255],[240,240,240,255],[32,192,32,255]]
       },
+      "expected": null,
+      "defect": null,
       "png_output": { "width": 30, "height": 40, "color": "Rgb8" },
       "jpeg_output": { "width": 30, "height": 40, "corners": null },
       "error": null
@@ -367,17 +787,27 @@
       "kind": "jpeg",
       "tags": ["format-matrix","exif-orientation"],
       "about": "JPEG with EXIF orientation 7 (transverse), decoded 30x40, corners W G B R; proves EXIF transverse swaps the dimensions.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
       "bytes": 675,
       "sha256": "11d5f76f1f338f10eca928e4638ac47c87406b46bde00749f637dab2710ce1de",
       "bit_depth": 8,
       "orientation": 7,
       "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
       "decoded": {
         "width": 30,
         "height": 40,
         "color": "Rgb8",
         "corners": [[240,240,240,255],[32,192,32,255],[32,64,224,255],[224,32,32,255]]
       },
+      "expected": null,
+      "defect": null,
       "png_output": { "width": 30, "height": 40, "color": "Rgb8" },
       "jpeg_output": { "width": 30, "height": 40, "corners": null },
       "error": null
@@ -387,19 +817,553 @@
       "kind": "jpeg",
       "tags": ["format-matrix","exif-orientation"],
       "about": "JPEG with EXIF orientation 8 (rotate 270), decoded 30x40, corners G W R B; proves EXIF rotate-270 swaps the dimensions.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
       "bytes": 675,
       "sha256": "f875fc59c96ed5c8e4e3a568e1b265c83281eb363beddb82c9a46db42fc4fe65",
       "bit_depth": 8,
       "orientation": 8,
       "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
       "decoded": {
         "width": 30,
         "height": 40,
         "color": "Rgb8",
         "corners": [[32,192,32,255],[240,240,240,255],[224,32,32,255],[32,64,224,255]]
       },
+      "expected": null,
+      "defect": null,
       "png_output": { "width": 30, "height": 40, "color": "Rgb8" },
       "jpeg_output": { "width": 30, "height": 40, "corners": null },
+      "error": null
+    },
+    {
+      "file": "wide-gamut.png",
+      "kind": "png",
+      "tags": ["wide-gamut"],
+      "about": "40x30 quadrants of the Display P3 primaries (#ff0000 #00ff00 #0000ff #ffffff) with the CC0 Display P3 profile assigned, stored in the PNG iCCP chunk; proves the image-crate path decodes wide-gamut pixels and an embedded profile.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
+      "bytes": 920,
+      "sha256": "7f2a84b96549c178c44093e0ad59e21a91993503c1775e6aaaaaab86c30f6062",
+      "bit_depth": 8,
+      "orientation": null,
+      "animation_frames": null,
+      "icc_profile": "sP3",
+      "capture": null,
+      "decoded": {
+        "width": 40,
+        "height": 30,
+        "color": "Rgb8",
+        "corners": [[255,0,0,255],[0,255,0,255],[0,0,255,255],[255,255,255,255]]
+      },
+      "expected": null,
+      "defect": null,
+      "png_output": { "width": 40, "height": 30, "color": "Rgb8" },
+      "jpeg_output": { "width": 40, "height": 30, "corners": null },
+      "error": null
+    },
+    {
+      "file": "wide-gamut.heic",
+      "kind": "heic",
+      "tags": ["wide-gamut"],
+      "about": "The same 40x30 Display P3 primary quadrants and CC0 Display P3 profile through heif-enc, carried in the HEIC colr box as colour type prof; proves the libheif path decodes wide-gamut pixels and an embedded profile.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
+      "bytes": 1307,
+      "sha256": "27245b2a4d392a805a8aca0529e0b7b288274a4759122a362589f43161a794f6",
+      "bit_depth": 8,
+      "orientation": null,
+      "animation_frames": null,
+      "icc_profile": "sP3",
+      "capture": null,
+      "decoded": {
+        "width": 40,
+        "height": 30,
+        "color": "Rgb8",
+        "corners": [[255,0,0,255],[0,255,0,255],[0,0,255,255],[255,255,255,255]]
+      },
+      "expected": null,
+      "defect": null,
+      "png_output": { "width": 40, "height": 30, "color": "Rgb8" },
+      "jpeg_output": { "width": 40, "height": 30, "corners": null },
+      "error": null
+    },
+    {
+      "file": "metadata.jpg",
+      "kind": "jpeg",
+      "tags": ["format-matrix","metadata","wide-gamut"],
+      "about": "40x30 corpus-palette quadrants carrying all three EXIF dates, both offsets, Make/Model, GPS, classic IPTC-IIM (caption, keywords, byline in an APP13 Photoshop IRB), and the CC0 Display P3 profile, with no Orientation tag; proves the field selection, the GPS drop, and that IPTC never reaches any output.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 + exiv2 + heif-enc",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
+      "bytes": 1569,
+      "sha256": "ecd21917ef63fac4a1230d949f4064d7a2517437f9d224b3cae84edd290a88d9",
+      "bit_depth": 8,
+      "orientation": null,
+      "animation_frames": null,
+      "icc_profile": "sP3",
+      "capture": {
+        "date_time_original": "2024:03:15 14:30:45",
+        "offset_time_original": "-05:00",
+        "date_time_digitized": "2024:03:16 09:00:00",
+        "offset_time_digitized": "-05:00",
+        "date_time": "2024:04:01 12:00:00",
+        "gps": true
+      },
+      "decoded": {
+        "width": 40,
+        "height": 30,
+        "color": "Rgb8",
+        "corners": [[224,31,32,255],[32,192,32,255],[32,64,224,255],[240,240,240,255]]
+      },
+      "expected": null,
+      "defect": null,
+      "png_output": { "width": 40, "height": 30, "color": "Rgb8" },
+      "jpeg_output": { "width": 40, "height": 30, "corners": null },
+      "error": null
+    },
+    {
+      "file": "metadata.heic",
+      "kind": "heic",
+      "tags": ["format-matrix","metadata","wide-gamut"],
+      "about": "The same capture EXIF set and CC0 Display P3 profile through heif-enc, carried as a HEIC Exif item and colr/prof box; proves the metadata policy's HEIC side.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 + exiv2 + heif-enc",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
+      "bytes": 1606,
+      "sha256": "5bfa27ccdada4d1083c116f19145a1e8355f51d44555e4515b010ef557a807c5",
+      "bit_depth": 8,
+      "orientation": null,
+      "animation_frames": null,
+      "icc_profile": "sP3",
+      "capture": {
+        "date_time_original": "2024:03:15 14:30:45",
+        "offset_time_original": "-05:00",
+        "date_time_digitized": "2024:03:16 09:00:00",
+        "offset_time_digitized": "-05:00",
+        "date_time": "2024:04:01 12:00:00",
+        "gps": true
+      },
+      "decoded": {
+        "width": 40,
+        "height": 30,
+        "color": "Rgb8",
+        "corners": [[224,31,32,255],[32,192,32,255],[32,65,224,255],[240,240,240,255]]
+      },
+      "expected": null,
+      "defect": null,
+      "png_output": { "width": 40, "height": 30, "color": "Rgb8" },
+      "jpeg_output": { "width": 40, "height": 30, "corners": null },
+      "error": null
+    },
+    {
+      "file": "mix-01-portrait.heic",
+      "kind": "heic",
+      "tags": ["mixed-batch"],
+      "about": "Dense procedural texture, 768x1024, cool light, 16-pixel red border; the portrait HEIC in the mixed batch.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
+      "bytes": 542643,
+      "sha256": "0d694cbcbaafb77043530770e171d4432f9aa490c932e74250e49b8bc2c14ff5",
+      "bit_depth": 8,
+      "orientation": null,
+      "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
+      "decoded": {
+        "width": 768,
+        "height": 1024,
+        "color": "Rgb8",
+        "corners": [[224,32,32,255],[224,32,32,255],[224,32,32,255],[224,32,32,255]]
+      },
+      "expected": null,
+      "defect": null,
+      "png_output": { "width": 768, "height": 1024, "color": "Rgb8" },
+      "jpeg_output": { "width": 768, "height": 1024, "corners": null },
+      "error": null
+    },
+    {
+      "file": "mix-02-landscape.heic",
+      "kind": "heic",
+      "tags": ["mixed-batch"],
+      "about": "Dense procedural texture, 1200x900, warm light, 16-pixel green border; the landscape HEIC in the mixed batch.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
+      "bytes": 796082,
+      "sha256": "787b4838d4b134f0c7b1f4eb7a0aad9aeb73d723b0bf35c510cf078f49ae5b18",
+      "bit_depth": 8,
+      "orientation": null,
+      "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
+      "decoded": {
+        "width": 1200,
+        "height": 900,
+        "color": "Rgb8",
+        "corners": [[32,192,32,255],[32,192,32,255],[32,192,32,255],[32,192,32,255]]
+      },
+      "expected": null,
+      "defect": null,
+      "png_output": { "width": 1200, "height": 900, "color": "Rgb8" },
+      "jpeg_output": { "width": 1200, "height": 900, "corners": null },
+      "error": null
+    },
+    {
+      "file": "mix-03-square.heic",
+      "kind": "heic",
+      "tags": ["mixed-batch"],
+      "about": "Dense procedural texture, 800x800, neutral light, 16-pixel blue border; the square HEIC in the mixed batch.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
+      "bytes": 354728,
+      "sha256": "fe06e68d4b8196b1f9b0e69a4c435a1a1f9da61319515707bce31732cf706cc2",
+      "bit_depth": 8,
+      "orientation": null,
+      "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
+      "decoded": {
+        "width": 800,
+        "height": 800,
+        "color": "Rgb8",
+        "corners": [[32,64,224,255],[32,64,224,255],[32,64,224,255],[32,64,224,255]]
+      },
+      "expected": null,
+      "defect": null,
+      "png_output": { "width": 800, "height": 800, "color": "Rgb8" },
+      "jpeg_output": { "width": 800, "height": 800, "corners": null },
+      "error": null
+    },
+    {
+      "file": "mix-04-wide.heic",
+      "kind": "heic",
+      "tags": ["mixed-batch"],
+      "about": "Dense procedural texture, 1024x576, dim light, 16-pixel light border; the wide HEIC in the mixed batch.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
+      "bytes": 313100,
+      "sha256": "91f2ff2ac623a9b977cf1b825ce94b7fa4cfca48657b904673947a7c8b185818",
+      "bit_depth": 8,
+      "orientation": null,
+      "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
+      "decoded": {
+        "width": 1024,
+        "height": 576,
+        "color": "Rgb8",
+        "corners": [[240,240,240,255],[240,240,240,255],[240,240,240,255],[240,240,240,255]]
+      },
+      "expected": null,
+      "defect": null,
+      "png_output": { "width": 1024, "height": 576, "color": "Rgb8" },
+      "jpeg_output": { "width": 1024, "height": 576, "corners": null },
+      "error": null
+    },
+    {
+      "file": "mix-05-phone.jpg",
+      "kind": "jpeg",
+      "tags": ["mixed-batch"],
+      "about": "Dense procedural texture, 900x675, daylight, 16-pixel red border; a phone-sized JPEG in the mixed batch.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
+      "bytes": 219709,
+      "sha256": "d17fece312b30d5081cc63d537232a92e1f3a0e394c726337f78ee18c7530ef3",
+      "bit_depth": 8,
+      "orientation": null,
+      "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
+      "decoded": {
+        "width": 900,
+        "height": 675,
+        "color": "Rgb8",
+        "corners": [[224,32,32,255],[224,32,32,255],[224,32,32,255],[224,32,32,255]]
+      },
+      "expected": null,
+      "defect": null,
+      "png_output": { "width": 900, "height": 675, "color": "Rgb8" },
+      "jpeg_output": { "width": 900, "height": 675, "corners": null },
+      "error": null
+    },
+    {
+      "file": "mix-06-camera.jpg",
+      "kind": "jpeg",
+      "tags": ["mixed-batch"],
+      "about": "Dense procedural texture, 1200x800, indoor light, 16-pixel green border; a camera-sized JPEG in the mixed batch.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
+      "bytes": 344542,
+      "sha256": "b520fbfd792a65f612dfd6c84007ea325c5dbc933459079ef8901a9cd1db36c9",
+      "bit_depth": 8,
+      "orientation": null,
+      "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
+      "decoded": {
+        "width": 1200,
+        "height": 800,
+        "color": "Rgb8",
+        "corners": [[32,192,32,255],[32,192,32,255],[32,192,32,255],[32,192,32,255]]
+      },
+      "expected": null,
+      "defect": null,
+      "png_output": { "width": 1200, "height": 800, "color": "Rgb8" },
+      "jpeg_output": { "width": 1200, "height": 800, "corners": null },
+      "error": null
+    },
+    {
+      "file": "mix-07-thumb.jpg",
+      "kind": "jpeg",
+      "tags": ["mixed-batch"],
+      "about": "Dense procedural texture, 200x150, 16-pixel blue border; the smallest mixed-batch fixture.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
+      "bytes": 6436,
+      "sha256": "795644c7c281660412c08b28457b3c702ff92fbbb08d01c39ea7c0af2f175caa",
+      "bit_depth": 8,
+      "orientation": null,
+      "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
+      "decoded": {
+        "width": 200,
+        "height": 150,
+        "color": "Rgb8",
+        "corners": [[32,64,224,255],[32,64,224,255],[32,64,224,255],[32,64,224,255]]
+      },
+      "expected": null,
+      "defect": null,
+      "png_output": { "width": 200, "height": 150, "color": "Rgb8" },
+      "jpeg_output": { "width": 200, "height": 150, "corners": null },
+      "error": null
+    },
+    {
+      "file": "mix-08-screenshot.png",
+      "kind": "png",
+      "tags": ["mixed-batch"],
+      "about": "Flat UI panels, 750x1334, low entropy, 16-pixel light border; a portrait screenshot PNG in the mixed batch.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
+      "bytes": 6181,
+      "sha256": "3cbeeaeb8085b8220cc88af029e867c1016053b35e595b7a1fd8e092988790ca",
+      "bit_depth": 8,
+      "orientation": null,
+      "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
+      "decoded": {
+        "width": 750,
+        "height": 1334,
+        "color": "Rgb8",
+        "corners": [[240,240,240,255],[240,240,240,255],[240,240,240,255],[240,240,240,255]]
+      },
+      "expected": null,
+      "defect": null,
+      "png_output": { "width": 750, "height": 1334, "color": "Rgb8" },
+      "jpeg_output": { "width": 750, "height": 1334, "corners": null },
+      "error": null
+    },
+    {
+      "file": "mix-09-screenshot-wide.png",
+      "kind": "png",
+      "tags": ["mixed-batch"],
+      "about": "Flat UI panels, 1280x800, low entropy, 16-pixel red border; a landscape screenshot PNG in the mixed batch.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
+      "bytes": 5029,
+      "sha256": "96bafd7f1248ab9e989fafb38da20e77641a39ff73afb683f32cfec4a59ed955",
+      "bit_depth": 8,
+      "orientation": null,
+      "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
+      "decoded": {
+        "width": 1280,
+        "height": 800,
+        "color": "Rgb8",
+        "corners": [[224,32,32,255],[224,32,32,255],[224,32,32,255],[224,32,32,255]]
+      },
+      "expected": null,
+      "defect": null,
+      "png_output": { "width": 1280, "height": 800, "color": "Rgb8" },
+      "jpeg_output": { "width": 1280, "height": 800, "corners": null },
+      "error": null
+    },
+    {
+      "file": "mix-10-menu.png",
+      "kind": "png",
+      "tags": ["mixed-batch"],
+      "about": "UI menu card on transparency, 480x800, Rgba8 with transparent corners; proves alpha survives the mixed batch.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
+      "bytes": 3908,
+      "sha256": "9b944c3a80af8e6345fbfdd98d879ef25d0c50a775c733275df1a19ef8e8a52c",
+      "bit_depth": 8,
+      "orientation": null,
+      "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
+      "decoded": {
+        "width": 480,
+        "height": 800,
+        "color": "Rgba8",
+        "corners": [[0,0,0,0],[0,0,0,0],[0,0,0,0],[0,0,0,0]]
+      },
+      "expected": null,
+      "defect": null,
+      "png_output": { "width": 480, "height": 800, "color": "Rgba8" },
+      "jpeg_output": { "width": 480, "height": 800, "corners": null },
+      "error": null
+    },
+    {
+      "file": "mix-11-illustration.webp",
+      "kind": "webp",
+      "tags": ["mixed-batch"],
+      "about": "Flat vector-like shapes, 800x600, 16-pixel blue border; the WebP illustration in the mixed batch.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
+      "bytes": 5714,
+      "sha256": "a38d001709526955b892321c5a4e7b36ea823713d397dacf0c9cb8b20b7d3b9a",
+      "bit_depth": 8,
+      "orientation": null,
+      "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
+      "decoded": {
+        "width": 800,
+        "height": 600,
+        "color": "Rgb8",
+        "corners": [[32,64,224,255],[32,64,224,255],[32,64,224,255],[32,64,224,255]]
+      },
+      "expected": null,
+      "defect": null,
+      "png_output": { "width": 800, "height": 600, "color": "Rgb8" },
+      "jpeg_output": { "width": 800, "height": 600, "corners": null },
+      "error": null
+    },
+    {
+      "file": "mix-12-scan.tiff",
+      "kind": "tiff",
+      "tags": ["mixed-batch"],
+      "about": "Near-white 900x1200 scan page with dark text rules, 16-pixel light border; the single-page TIFF in the mixed batch.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
+      "bytes": 7460,
+      "sha256": "eff8da87efd4ffa823fe8ceb2e291614b9389e214151807535c96d98572a131e",
+      "bit_depth": 8,
+      "orientation": null,
+      "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
+      "decoded": {
+        "width": 900,
+        "height": 1200,
+        "color": "Rgb8",
+        "corners": [[240,240,240,255],[240,240,240,255],[240,240,240,255],[240,240,240,255]]
+      },
+      "expected": null,
+      "defect": null,
+      "png_output": { "width": 900, "height": 1200, "color": "Rgb8" },
+      "jpeg_output": { "width": 900, "height": 1200, "corners": null },
+      "error": null
+    },
+    {
+      "file": "mix-13-fullres.png",
+      "kind": "png",
+      "tags": ["mixed-batch"],
+      "about": "Flat UI panels, 4032x3024, 16-pixel light border; the 12-megapixel geometry case in the mixed batch.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
+      "bytes": 43135,
+      "sha256": "694ce05480f1f29d387d83a36c56edd2651004105e718a33df8aab2794fd4678",
+      "bit_depth": 8,
+      "orientation": null,
+      "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
+      "decoded": {
+        "width": 4032,
+        "height": 3024,
+        "color": "Rgb8",
+        "corners": [[240,240,240,255],[240,240,240,255],[240,240,240,255],[240,240,240,255]]
+      },
+      "expected": null,
+      "defect": null,
+      "png_output": { "width": 4032, "height": 3024, "color": "Rgb8" },
+      "jpeg_output": { "width": 4032, "height": 3024, "corners": null },
       "error": null
     },
     {
@@ -407,12 +1371,22 @@
       "kind": "jpeg",
       "tags": ["truncated"],
       "about": "Truncated JPEG, the first 200 bytes of a valid 40x30 image; proves incomplete files fail to decode instead of producing partial output.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
       "bytes": 200,
       "sha256": "f0e600038d01acfc187ecb1faa3649c8970a93ca5b1e51d930f26b104efa841f",
       "bit_depth": null,
       "orientation": null,
       "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
       "decoded": null,
+      "expected": null,
+      "defect": null,
       "png_output": null,
       "jpeg_output": null,
       "error": "decode"
@@ -422,15 +1396,35 @@
       "kind": "png",
       "tags": ["corrupt"],
       "about": "Ten bytes of ASCII text named .png; proves corrupt files fail to decode with a clear error.",
+      "provenance": {
+        "kind": "generated",
+        "detail": "tests/fixtures/generate.sh; ImageMagick 7 drawing",
+        "license": "GPL-3.0-or-later",
+        "url": null
+      },
       "bytes": 10,
       "sha256": "91a3072fe20c0552bfa0c3c90362af3d455a5fd4b9ec5c0c3035ade2b2258d70",
       "bit_depth": null,
       "orientation": null,
       "animation_frames": null,
+      "icc_profile": null,
+      "capture": null,
       "decoded": null,
+      "expected": null,
+      "defect": null,
       "png_output": null,
       "jpeg_output": null,
       "error": "decode"
+    }
+  ],
+  "assets": [
+    {
+      "file": "icc/sP3-display-p3.icc",
+      "role": "icc-profile",
+      "origin": "Blender 5.2 datafiles colormanagement/icc/srgb_p3d65_display.icc; embedded ICC copyright tag: CC0",
+      "license": "CC0-1.0",
+      "bytes": 480,
+      "sha256": "cb51de38e482ee974c0c76b9689e16aad04bad16e226fed2f30c842d15ff3a3d"
     }
   ]
 }

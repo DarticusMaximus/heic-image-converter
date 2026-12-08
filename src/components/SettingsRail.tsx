@@ -1,10 +1,11 @@
+import type { Ref } from "react";
 import {
   FORMAT_INFO,
   QUALITY_INFO,
   formatBytes,
   middleTruncate,
 } from "../format";
-import type { EstimateResult, OutputFormat, Quality, Settings } from "../types";
+import type { EstimateResult, OutputFormat, Phase, Quality, Settings } from "../types";
 import {
   IconArrowRight,
   IconCheck,
@@ -13,8 +14,6 @@ import {
   IconX,
   Spinner,
 } from "./Icons";
-
-export type Phase = "idle" | "converting" | "done";
 
 const FORMATS: OutputFormat[] = ["png", "jpeg", "heic"];
 const QUALITIES: Quality[] = ["smallest", "balanced", "high", "maximum"];
@@ -36,6 +35,9 @@ interface Props {
   onClearOutput: () => void;
   onConvert: () => void;
   onCancel: () => void;
+  convertPrimary: boolean;
+  convertRef: Ref<HTMLButtonElement>;
+  cancelRef: Ref<HTMLButtonElement>;
 }
 
 export function SettingsRail({
@@ -54,13 +56,19 @@ export function SettingsRail({
   onClearOutput,
   onConvert,
   onCancel,
+  convertPrimary,
+  convertRef,
+  cancelRef,
 }: Props) {
   const disabled = phase === "converting";
   const lossy = settings.format !== "png";
   const format = FORMAT_INFO[settings.format];
+  // A request (or the debounce window before it) is the card's loading state.
+  // After a conversion the card shows the measured result instead.
+  const busy = estimating;
 
   const shownBytes =
-    phase === "done" && actualBytes != null ? actualBytes : estimate?.estimatedTotalBytes ?? null;
+    phase === "finished" && actualBytes != null ? actualBytes : estimate?.estimatedTotalBytes ?? null;
 
   const percent =
     progress && progress.total > 0
@@ -68,7 +76,7 @@ export function SettingsRail({
       : 0;
 
   const delta = (() => {
-    if (phase === "done" || !shownBytes || !inputBytes) return null;
+    if (phase === "finished" || !shownBytes || !inputBytes) return null;
     if (shownBytes <= inputBytes) {
       return `${Math.round((1 - shownBytes / inputBytes) * 100)}% smaller`;
     }
@@ -77,6 +85,11 @@ export function SettingsRail({
 
   return (
     <aside className="rail" aria-label="Conversion settings">
+      {phase === "converting" && (
+        <p className="rail-locked" role="note">
+          Settings are locked while converting.
+        </p>
+      )}
       <div className="rail-scroll">
         <section className="section">
           <h2 className="section-label">Convert to</h2>
@@ -94,6 +107,7 @@ export function SettingsRail({
             ))}
           </div>
           <p className="hint">{format.hint}</p>
+          <p className="hint">{format.metadata}</p>
         </section>
 
         <section className="section">
@@ -198,26 +212,26 @@ export function SettingsRail({
       </div>
 
       <div className="cta">
-        <div className="estimate-card">
+        <div className="estimate-card" aria-busy={busy}>
           <div className="estimate-top">
-            <span>{phase === "done" ? "Result" : "Estimated result"}</span>
-            {estimating && phase !== "done" && <Spinner size={13} />}
+            <span>{phase === "finished" ? "Result" : "Estimated result"}</span>
+            {busy && <Spinner size={13} />}
           </div>
           <div className="estimate-value">
             {shownBytes != null ? (
               formatBytes(shownBytes)
-            ) : estimating ? (
+            ) : busy ? (
               <span className="skeleton" aria-label="Estimating" />
             ) : (
               "—"
             )}
           </div>
           <div className="estimate-sub">
-            {phase === "done" ? (
+            {phase === "finished" ? (
               `${actualCount} ${actualCount === 1 ? "image" : "images"} written`
             ) : estimate ? (
               `for ${fileCount} ${fileCount === 1 ? "image" : "images"} · sampled ${estimate.sampled} of ${fileCount}`
-            ) : estimating ? (
+            ) : busy ? (
               "Sampling a few images…"
             ) : (
               "No estimate available"
@@ -234,28 +248,30 @@ export function SettingsRail({
               <div className="bar" style={{ width: `${percent}%` }} />
             </div>
             <div className="progress-meta">
-              <span>{cancelling ? "Finishing current image…" : "Converting…"}</span>
+              <span>{cancelling ? "Cancelling…" : "Converting…"}</span>
               <span>
                 {progress?.completed ?? 0} / {progress?.total ?? fileCount}
               </span>
             </div>
-            <button className="btn ghost" onClick={onCancel} disabled={cancelling}>
+            <button className="btn ghost" onClick={onCancel} disabled={cancelling} ref={cancelRef}>
               Cancel
             </button>
           </div>
         ) : (
           <button
-            className="btn primary convert"
+            className={convertPrimary ? "btn convert primary" : "btn convert"}
+            data-primary={convertPrimary ? "true" : undefined}
             onClick={onConvert}
             disabled={fileCount === 0}
             title="Convert (Ctrl+Enter)"
+            ref={convertRef}
           >
             <IconArrowRight size={17} />
             Convert {fileCount} {fileCount === 1 ? "image" : "images"}
           </button>
         )}
 
-        <p className="footnote">Originals are never modified · metadata is dropped</p>
+        <p className="footnote">Originals are never modified · GPS location is always removed</p>
       </div>
     </aside>
   );

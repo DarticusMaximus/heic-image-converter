@@ -1,12 +1,16 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
+import railSource from "./components/SettingsRail.tsx?raw";
 import {
-  DEFAULT_SETTINGS,
+  FORMAT_INFO,
+  estimateFor,
+  estimateIndex,
+  estimateKey,
   formatBytes,
-  loadSettings,
-  saveSettings,
+  settleEstimate,
   targetPixels,
 } from "./format";
+import type { EstimateResult } from "./types";
 
 describe("formatBytes", () => {
   it("reports zero, negative, and non-finite sizes as zero bytes", () => {
@@ -71,119 +75,133 @@ describe("targetPixels", () => {
   });
 });
 
-describe("test environment", () => {
-  it("provides a DOM with localStorage available", () => {
-    expect(typeof localStorage).not.toBe("undefined");
+describe("estimateIndex", () => {
+  it("maps every item's path to its own estimated bytes", () => {
+    const index = estimateIndex([
+      { path: "/shots/a.heic", estimatedBytes: 1_048_576 },
+      { path: "/shots/b.jpg", estimatedBytes: 4096 },
+      { path: "/shots/c.png", estimatedBytes: 0 },
+    ]);
+
+    expect(index.size).toBe(3);
+    expect(index.get("/shots/a.heic")).toBe(1_048_576);
+    expect(index.get("/shots/b.jpg")).toBe(4096);
+    expect(index.get("/shots/c.png")).toBe(0);
+    expect(index.get("/shots/missing.heic")).toBeUndefined();
+  });
+
+  it("returns an empty map for an empty list", () => {
+    const index = estimateIndex([]);
+    expect(index.size).toBe(0);
+    expect(index.get("/shots/a.heic")).toBeUndefined();
+  });
+
+  it("keeps the last entry when a path repeats", () => {
+    const index = estimateIndex([
+      { path: "/shots/a.heic", estimatedBytes: 100 },
+      { path: "/shots/b.jpg", estimatedBytes: 200 },
+      { path: "/shots/a.heic", estimatedBytes: 300 },
+    ]);
+
+    expect(index.size).toBe(2);
+    expect(index.get("/shots/a.heic")).toBe(300);
+    expect(index.get("/shots/b.jpg")).toBe(200);
   });
 });
 
-describe("settings", () => {
-  beforeEach(() => {
-    localStorage.clear();
-  });
+describe("estimate lifecycle", () => {
+  const files = [
+    { path: "/shots/a.heic", width: 4000, height: 3000, bytes: 2_000_000 },
+    { path: "/shots/b.jpg", width: 1200, height: 800, bytes: 400_000 },
+  ];
+  const settings = {
+    format: "jpeg" as const,
+    quality: "high" as const,
+    maxDimension: null,
+  };
 
-  /** Returns the storage key the app actually uses, discovered by saving once. */
-  function settingsKey(): string {
-    saveSettings(DEFAULT_SETTINGS);
-    const key = localStorage.key(0);
-    if (key === null) throw new Error("saveSettings wrote nothing to storage");
-    return key;
-  }
-
-  /** Seeds stored state with raw text, including values the app would never write. */
-  function seedRaw(raw: string) {
-    localStorage.setItem(settingsKey(), raw);
-  }
-
-  function seedStored(settings: unknown) {
-    seedRaw(JSON.stringify(settings));
-  }
-
-  it("returns defaults when nothing is stored", () => {
-    expect(loadSettings()).toEqual(DEFAULT_SETTINGS);
-  });
-
-  it("returns defaults when the stored value is not JSON", () => {
-    seedRaw("{not json");
-    expect(loadSettings()).toEqual(DEFAULT_SETTINGS);
-  });
-
-  it("returns defaults when the stored value parses to null", () => {
-    seedRaw("null");
-    expect(loadSettings()).toEqual(DEFAULT_SETTINGS);
-  });
-
-  it("replaces an unknown format with the default", () => {
-    seedStored({ format: "gif" });
-    expect(loadSettings().format).toBe("jpeg");
-  });
-
-  it("replaces an unknown quality with the default", () => {
-    seedStored({ quality: "ultra" });
-    expect(loadSettings().quality).toBe("high");
-  });
-
-  it("rejects a maxDimension below the minimum", () => {
-    seedStored({ maxDimension: 15 });
-    expect(loadSettings().maxDimension).toBe(null);
-  });
-
-  it("keeps a maxDimension at or above the minimum", () => {
-    seedStored({ maxDimension: 16 });
-    expect(loadSettings().maxDimension).toBe(16);
-  });
-
-  it("rejects a non-numeric maxDimension", () => {
-    seedStored({ maxDimension: "16" });
-    expect(loadSettings().maxDimension).toBe(null);
-  });
-
-  it("keeps an unset maxDimension unset", () => {
-    seedStored({ maxDimension: null });
-    expect(loadSettings().maxDimension).toBe(null);
-  });
-
-  it("rejects an empty output directory", () => {
-    seedStored({ outputDir: "" });
-    expect(loadSettings().outputDir).toBe(null);
-  });
-
-  it("rejects a non-string output directory", () => {
-    seedStored({ outputDir: 42 });
-    expect(loadSettings().outputDir).toBe(null);
-  });
-
-  it("keeps a valid output directory", () => {
-    seedStored({ outputDir: "/tmp/out" });
-    expect(loadSettings().outputDir).toBe("/tmp/out");
-  });
-
-  it("rejects a string overwrite flag", () => {
-    seedStored({ overwrite: "true" });
-    expect(loadSettings().overwrite).toBe(false);
-  });
-
-  it("keeps a boolean overwrite flag", () => {
-    seedStored({ overwrite: true });
-    expect(loadSettings().overwrite).toBe(true);
-  });
-
-  it("round-trips a fully populated settings object", () => {
-    const stored = {
-      format: "heic" as const,
-      quality: "maximum" as const,
-      maxDimension: 4096,
-      outputDir: "/home/user/out",
-      overwrite: true,
+  function result(totalBytes = 1_000): EstimateResult {
+    return {
+      bytesPerPixel: 0.5,
+      estimatedTotalBytes: totalBytes,
+      totalPixels: 2_000,
+      sampled: 2,
+      samples: [],
+      items: [{ path: "/shots/a.heic", estimatedBytes: totalBytes }],
     };
-    saveSettings(stored);
-    expect(loadSettings()).toEqual(stored);
+  }
+
+  it("keys the estimate by the queue and the three settings that change size", () => {
+    const base = estimateKey(files, settings);
+
+    // Same inputs, new objects: the key is a value, so nothing re-samples.
+    expect(estimateKey(files.map((file) => ({ ...file })), { ...settings })).toBe(base);
+
+    expect(estimateKey(files, { ...settings, format: "heic" })).not.toBe(base);
+    expect(estimateKey(files, { ...settings, quality: "maximum" })).not.toBe(base);
+    expect(estimateKey(files, { ...settings, maxDimension: 1920 })).not.toBe(base);
+    expect(estimateKey([{ ...files[0], bytes: files[0].bytes + 1 }], settings)).not.toBe(base);
+    expect(estimateKey([files[1], files[0]], settings)).not.toBe(base);
   });
 
-  it("stays silent when storage rejects writes", () => {
-    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
-      throw new Error("QuotaExceededError");
-    });
-    expect(() => saveSettings(DEFAULT_SETTINGS)).not.toThrow();
+  it("renders no estimate after a settings change: the new key has no result yet", () => {
+    const pngKey = estimateKey(files, { ...settings, format: "png" });
+    const heicKey = estimateKey(files, { ...settings, format: "heic" });
+    const stored = { key: pngKey, result: result(10_600_000) };
+
+    expect(estimateFor(pngKey, stored)).toEqual(stored.result);
+    expect(estimateFor(heicKey, stored)).toBeNull();
+    expect(estimateFor(heicKey, null)).toBeNull();
+  });
+
+  it("does not render a superseded result computed for a different key", () => {
+    const oldKey = estimateKey(files, settings);
+    const grownKey = estimateKey(
+      [...files, { path: "/shots/c.png", width: 800, height: 600, bytes: 100_000 }],
+      settings,
+    );
+
+    const settled = settleEstimate(oldKey, result(), 4, 4);
+    expect(settled).toEqual({ key: oldKey, result: result() });
+    expect(estimateFor(grownKey, settled)).toBeNull();
+  });
+
+  it("clearAll invalidates an in-flight result by bumping the sequence", () => {
+    const key = estimateKey(files, settings);
+
+    // Clear all issues sequence 5 while request 4 is still encoding, so its
+    // result is dropped and cannot repopulate the emptied queue.
+    expect(settleEstimate(key, result(), 4, 5)).toBeNull();
+
+    // The same job is stored while it is the latest request.
+    expect(settleEstimate(key, result(), 5, 5)).toEqual({ key, result: result() });
   });
 });
+
+describe("format metadata copy", () => {
+  it("each_format_states_what_metadata_it_keeps", () => {
+    const png = FORMAT_INFO.png.metadata;
+    const jpeg = FORMAT_INFO.jpeg.metadata;
+    const heic = FORMAT_INFO.heic.metadata;
+
+    // Exact strings: the policy is a promise, so a vague or reverted line fails.
+    expect(png).toBe("Keeps the capture date and colour profile. Location is removed.");
+    expect(jpeg).toBe("Keeps the capture date and colour profile. Location is removed.");
+    expect(heic).toBe("HEIC output keeps neither the capture date nor the colour profile.");
+
+    // Every format says something; the pair that keeps metadata is identical,
+    // and HEIC's honest "neither" is visibly different from it.
+    for (const line of [png, jpeg, heic]) {
+      expect(line.trim().length).toBeGreaterThan(0);
+    }
+    expect(png).toBe(jpeg);
+    expect(heic).not.toBe(png);
+
+    // The CTA footnote names the one field that is always removed instead of
+    // making a blanket claim about all metadata. Source-level; rendered tests
+    // are feature 05's job.
+    expect(railSource).toContain("GPS location is always removed");
+    expect(railSource).not.toContain(["metadata", "is", "dropped"].join(" "));
+  });
+});
+

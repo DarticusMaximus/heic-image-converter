@@ -1,4 +1,5 @@
-import { memo } from "react";
+import { memo, useEffect, useRef } from "react";
+import { explainFailure } from "../errors";
 import { formatBytes } from "../format";
 import type { FileItem } from "../types";
 import {
@@ -24,6 +25,7 @@ interface Props {
   onClear: () => void;
   onRemove: (path: string) => void;
   onReveal: (path: string) => void;
+  onVisible: (path: string) => void;
 }
 
 export function FileList({
@@ -38,6 +40,7 @@ export function FileList({
   onClear,
   onRemove,
   onReveal,
+  onVisible,
 }: Props) {
   return (
     <section className="file-list" aria-label="Selected images">
@@ -54,15 +57,30 @@ export function FileList({
           )}
         </div>
         <div className="list-actions">
-          <button className="btn small" onClick={onPickFiles} disabled={busy}>
+          <button
+            className="btn small"
+            onClick={onPickFiles}
+            disabled={busy}
+            title={busy ? "Wait for the conversion to finish" : undefined}
+          >
             <IconFiles size={15} />
             Add images
           </button>
-          <button className="btn small" onClick={onPickFolder} disabled={busy}>
+          <button
+            className="btn small"
+            onClick={onPickFolder}
+            disabled={busy}
+            title={busy ? "Wait for the conversion to finish" : undefined}
+          >
             <IconFolderPlus size={15} />
             Add folder
           </button>
-          <button className="btn small ghost" onClick={onClear} disabled={busy}>
+          <button
+            className="btn small ghost"
+            onClick={onClear}
+            disabled={busy}
+            title={busy ? "Wait for the conversion to finish" : undefined}
+          >
             Clear
           </button>
         </div>
@@ -75,8 +93,10 @@ export function FileList({
             file={file}
             thumb={thumbs[file.path]}
             estimate={file.status === "pending" ? estimateFor(file) : null}
+            busy={busy}
             onRemove={onRemove}
             onReveal={onReveal}
+            onVisible={onVisible}
           />
         ))}
       </div>
@@ -88,19 +108,64 @@ interface RowProps {
   file: FileItem;
   thumb: string | undefined;
   estimate: number | null;
+  busy: boolean;
   onRemove: (path: string) => void;
   onReveal: (path: string) => void;
+  onVisible: (path: string) => void;
 }
 
-const FileRow = memo(function FileRow({ file, thumb, estimate, onRemove, onReveal }: RowProps) {
+const FileRow = memo(function FileRow({
+  file,
+  thumb,
+  estimate,
+  busy,
+  onRemove,
+  onReveal,
+  onVisible,
+}: RowProps) {
+  const rowRef = useRef<HTMLDivElement | null>(null);
+  const reported = useRef(false);
+
+  // §6b: one observer per row, 200 px ahead of the viewport. It reports once
+  // and disconnects; without `IntersectionObserver` it reports immediately, so
+  // the list degrades to eager thumbnails instead of showing none.
+  useEffect(() => {
+    const node = rowRef.current;
+    if (!node) return;
+    const report = () => {
+      if (reported.current) return;
+      reported.current = true;
+      onVisible(file.path);
+    };
+    if (typeof IntersectionObserver === "undefined") {
+      report();
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            report();
+            observer.disconnect();
+            return;
+          }
+        }
+      },
+      { rootMargin: "200px 0px" },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [file.path, onVisible]);
+
   const dimensions =
     file.width != null && file.height != null
       ? `${file.width} × ${file.height}`
       : "unknown size";
   const meta = [file.kind.toUpperCase(), dimensions, formatBytes(file.bytes)].join(" · ");
+  const failure = file.error ? explainFailure(file.error) : null;
 
   return (
-    <div className={`row ${file.status}`} data-path={file.path}>
+    <div ref={rowRef} className={`row ${file.status}`} data-path={file.path}>
       <div className="thumb">
         {thumb ? (
           <img src={thumb} alt="" width={44} height={44} draggable={false} />
@@ -114,9 +179,18 @@ const FileRow = memo(function FileRow({ file, thumb, estimate, onRemove, onRevea
           {file.name}
         </div>
         <div className="row-meta">{meta}</div>
-        {file.error && (
-          <div className="row-error" title={file.error}>
-            {file.error}
+        {failure && (
+          <div className="row-error">
+            <div className="row-error-message">{failure.message}</div>
+            <div className="row-error-advice">{failure.advice}</div>
+            {failure.detail && (
+              <div className="row-error-detail">
+                <details>
+                  <summary>Details</summary>
+                  <code>{failure.detail}</code>
+                </details>
+              </div>
+            )}
           </div>
         )}
       </div>
@@ -157,8 +231,10 @@ const FileRow = memo(function FileRow({ file, thumb, estimate, onRemove, onRevea
         )}
         <button
           className="icon-btn"
-          title="Remove from list"
+          title={busy ? "Wait for the conversion to finish" : "Remove from list"}
+          disabled={busy}
           onClick={() => onRemove(file.path)}
+          data-remove-for={file.path}
         >
           <IconX size={15} />
         </button>

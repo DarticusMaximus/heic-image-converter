@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -6,21 +6,13 @@ import * as api from "./api";
 import { DropZone } from "./components/DropZone";
 import { FileList } from "./components/FileList";
 import { IconDrop, IconShield, IconX, LogoMark, Spinner } from "./components/Icons";
-import { SettingsRail, type Phase } from "./components/SettingsRail";
+import { SettingsRail } from "./components/SettingsRail";
 import { SummaryBanner } from "./components/SummaryBanner";
-import {
-  loadSettings,
-  saveSettings,
-  targetPixels,
-} from "./format";
-import { applyOutcome, toItem } from "./rows";
-import type {
-  EstimateResult,
-  FileItem,
-  ProgressEvent,
-  Settings,
-  Summary,
-} from "./types";
+import { estimateFor, estimateIndex } from "./format";
+import { shouldAutoExpire, skipReasonFragment, toNotice } from "./errors";
+import { createInitialState, reduce } from "./machine";
+import { saveSettings } from "./settings";
+import type { FileItem, ProgressEvent, Settings } from "./types";
 
 const IMAGE_EXTENSIONS = [
   "heic",
@@ -38,153 +30,258 @@ const IMAGE_EXTENSIONS = [
   "gif",
 ];
 
-interface Notice {
-  kind: "info" | "warn" | "error";
-  text: string;
-}
+export default function App({
+  initialSettings,
+  settingsLoadFailed = false,
+}: {
+  initialSettings: Settings;
+  /** The bootstrap read failed, so the mount save must not touch the file. */
+  settingsLoadFailed?: boolean;
+}) {
+  const [state, dispatch] = useReducer(reduce, undefined, () =>
+    createInitialState(initialSettings),
+  );
 
-export default function App() {
-  const [files, setFiles] = useState<FileItem[]>([]);
-  const [settings, setSettings] = useState<Settings>(() => loadSettings());
-  const [thumbs, setThumbs] = useState<Record<string, string>>({});
-  const [scanning, setScanning] = useState(false);
-  const [dragging, setDragging] = useState(false);
-  const [phase, setPhase] = useState<Phase>("idle");
-  const [progress, setProgress] = useState<{ completed: number; total: number } | null>(null);
-  const [cancelling, setCancelling] = useState(false);
-  const [estimate, setEstimate] = useState<EstimateResult | null>(null);
-  const [estimating, setEstimating] = useState(false);
-  const [summary, setSummary] = useState<Summary | null>(null);
-  const [notice, setNotice] = useState<Notice | null>(null);
-
-  const phaseRef = useRef<Phase>("idle");
-  const convertingRef = useRef(false);
+  // The only two refs the machine needs: a monotonic estimate request id, and a
+  // synchronous latch so a double Ctrl+Enter cannot start two conversions (the
+  // Rust flag stays the second line).
   const estimateSeq = useRef(0);
+  const convertingRef = useRef(false);
 
-  useEffect(() => {
-    phaseRef.current = phase;
-  }, [phase]);
+  // The reducer owns the scan epoch. This render-synced mirror lets `addPaths`
+  // capture the epoch its scan began in at call time and carry it to the
+  // landing event, so Clear all can reject a scan it happened during. Mirrored
+  // from state (not a second counter) so a Clear the reducer refuses while
+  // converting cannot desynchronise the two.
+  const scanEpochRef = useRef(state.scanEpoch);
+  scanEpochRef.current = state.scanEpoch;
 
-  useEffect(() => {
-    saveSettings(settings);
-  }, [settings]);
+  // One native dialog at a time. The latch is synchronous so a second click
+  // (or Ctrl+O) lands while the first `open` is still awaiting and is ignored.
+  // It covers only the dialog itself: the scan the dialog returns is awaited
+  // outside the latch, so Escape and every enabled control stay live while a
+  // long folder read is still in flight.
+  const pickerBusy = useRef(false);
 
-  useEffect(() => {
-    if (!notice) return;
-    const timer = setTimeout(() => setNotice(null), 8000);
-    return () => clearTimeout(timer);
-  }, [notice]);
+  // Focus targets for §5's transitions. The previous-state effect below moves
+  // focus between them; a missing or disabled target makes `.focus()` a no-op.
+  const chooseImagesRef = useRef<HTMLButtonElement | null>(null);
+  const dropZoneRef = useRef<HTMLDivElement | null>(null);
+  const convertRef = useRef<HTMLButtonElement | null>(null);
+  const cancelRef = useRef<HTMLButtonElement | null>(null);
+  const showResultsRef = useRef<HTMLButtonElement | null>(null);
+
+  // The trigger is captured before the dialog opens because the native dialog
+  // moves focus away (and jsdom's mock blurs it deliberately). Restoring in
+  // `finally` covers cancel, error, an add into a non-empty queue, and the
+  // output pick. On a first add the trigger unmounts once the caller adds the
+  // files, so the `isConnected` check turns the restore into a no-op and the
+  // queue `0 → >0` focus effect wins. Only `pick()` — the native `open()` call —
+  // runs inside the latch; the scan it returns is awaited by the caller after
+  // the latch has already been cleared.
+  const openPicker = useCallback(
+    async <T,>(pick: () => Promise<T>): Promise<T | undefined> => {
+      if (pickerBusy.current) return undefined;
+      pickerBusy.current = true;
+      const trigger = document.activeElement;
+      try {
+        return await pick();
+      } catch (error) {
+        dispatch({ type: "noticeShown", notice: toNotice(error, "picker") });
+        return undefined;
+      } finally {
+        pickerBusy.current = false;
+        if (trigger instanceof HTMLElement && trigger.isConnected) {
+          trigger.focus();
+        }
+      }
+    },
+    [],
+  );
+
+  const showBusyNotice = useCallback(() => {
+    dispatch({
+      type: "noticeShown",
+      notice: { kind: "warn", text: "Let the current conversion finish first." },
+    });
+  }, []);
 
   /* ---------------------------------------------------------------- adding */
 
-  const addPaths = useCallback(async (paths: string[]) => {
-    if (!paths.length) return;
-    if (phaseRef.current === "converting") {
-      setNotice({ kind: "warn", text: "Let the current conversion finish first." });
-      return;
-    }
-    setScanning(true);
-    try {
-      const result = await api.scanPaths(paths);
-      const incoming = result.files.map(toItem);
-      setFiles((previous) => {
-        const seen = new Set(previous.map((file) => file.path));
-        return [...previous, ...incoming.filter((file) => !seen.has(file.path))];
-      });
-      setSummary(null);
-      setPhase("idle");
-
-      if (result.truncated) {
-        setNotice({
-          kind: "warn",
-          text: "That is a lot of images — only the first 20,000 were added.",
-        });
-      } else if (result.skipped.length > 0 && result.files.length === 0) {
-        setNotice({
-          kind: "warn",
-          text: `Nothing to add: ${result.skipped[0].reason}.`,
-        });
-      } else if (result.skipped.length > 0) {
-        setNotice({
-          kind: "info",
-          text: `${result.skipped.length} ${
-            result.skipped.length === 1 ? "file was" : "files were"
-          } skipped (unsupported or unreadable).`,
-        });
+  const addPaths = useCallback(
+    async (paths: string[]) => {
+      if (!paths.length) return;
+      // The epoch is captured before the await: if Clear all runs while this
+      // scan is in flight, the landing event carries the old epoch and the
+      // reducer discards it instead of repopulating the queue.
+      const epoch = scanEpochRef.current;
+      if (state.phase === "converting") {
+        // The reducer turns this into the "let the current conversion finish"
+        // warning; scanning now would only be discarded.
+        dispatch({ type: "addStarted", epoch });
+        return;
       }
-    } catch (error) {
-      setNotice({ kind: "error", text: String(error) });
-    } finally {
-      setScanning(false);
-    }
-  }, []);
+      dispatch({ type: "addStarted", epoch });
+      try {
+        const result = await api.scanPaths(paths);
+        // Translate skip reasons before the machine composes its "Nothing to
+        // add" notice, so no raw backend string can reach the toast.
+        dispatch({
+          type: "addSucceeded",
+          epoch,
+          result: {
+            ...result,
+            skipped: result.skipped.map((skip) => ({
+              ...skip,
+              reason: skipReasonFragment(skip.reason),
+            })),
+          },
+        });
+      } catch (error) {
+        dispatch({ type: "addFailed", epoch, notice: toNotice(error, "scan") });
+      }
+    },
+    [state.phase],
+  );
+
+  // The mount-only adopt effect routes every path through the latest
+  // `addPaths`, so its converting guard keeps reading the current phase without
+  // re-running the effect (and re-draining) on every phase change.
+  const addPathsRef = useRef(addPaths);
+  addPathsRef.current = addPaths;
 
   const pickFiles = useCallback(async () => {
-    if (phaseRef.current === "converting") return;
-    try {
-      const picked = await open({
+    if (state.phase === "converting") {
+      showBusyNotice();
+      return;
+    }
+    const picked = await openPicker(() =>
+      open({
         multiple: true,
         title: "Choose images",
         filters: [{ name: "Images", extensions: IMAGE_EXTENSIONS }],
-      });
-      if (!picked) return;
-      await addPaths(Array.isArray(picked) ? picked : [picked]);
-    } catch (error) {
-      setNotice({ kind: "error", text: String(error) });
-    }
-  }, [addPaths]);
+      }),
+    );
+    if (!picked) return;
+    await addPaths(Array.isArray(picked) ? picked : [picked]);
+  }, [addPaths, openPicker, showBusyNotice, state.phase]);
 
   const pickFolder = useCallback(async () => {
-    if (phaseRef.current === "converting") return;
-    try {
-      const picked = await open({
+    if (state.phase === "converting") {
+      showBusyNotice();
+      return;
+    }
+    const picked = await openPicker(() =>
+      open({
         directory: true,
         multiple: true,
         title: "Choose a folder of images",
-      });
-      if (!picked) return;
-      await addPaths(Array.isArray(picked) ? picked : [picked]);
-    } catch (error) {
-      setNotice({ kind: "error", text: String(error) });
-    }
-  }, [addPaths]);
+      }),
+    );
+    if (!picked) return;
+    await addPaths(Array.isArray(picked) ? picked : [picked]);
+  }, [addPaths, openPicker, showBusyNotice, state.phase]);
 
   const pickOutput = useCallback(async () => {
-    if (phaseRef.current === "converting") return;
-    try {
-      const picked = await open({
+    if (state.phase === "converting") {
+      showBusyNotice();
+      return;
+    }
+    const picked = await openPicker(() =>
+      open({
         directory: true,
         multiple: false,
         title: "Choose where converted images go",
-      });
-      if (!picked || Array.isArray(picked)) return;
-      setSettings((previous) => ({ ...previous, outputDir: picked }));
-      setPhase("idle");
-      setSummary(null);
-      setFiles((previous) =>
-        previous.map((file) => ({ ...file, status: "pending", result: null, error: null })),
-      );
-    } catch (error) {
-      setNotice({ kind: "error", text: String(error) });
-    }
-  }, []);
+      }),
+    );
+    if (!picked || Array.isArray(picked)) return;
+    dispatch({ type: "settingsChanged", patch: { outputDir: picked } });
+  }, [openPicker, showBusyNotice, state.phase]);
 
   const removeFile = useCallback((path: string) => {
-    setFiles((previous) => previous.filter((file) => file.path !== path));
-    setSummary(null);
+    dispatch({ type: "rowRemoved", path });
   }, []);
 
   const clearAll = useCallback(() => {
-    setFiles([]);
-    setThumbs({});
-    setSummary(null);
-    setEstimate(null);
-    setPhase("idle");
-    setProgress(null);
+    dispatch({ type: "clearAll" });
   }, []);
 
-  /* ------------------------------------------------------------ drag & drop */
+  const updateSettings = useCallback((patch: Partial<Settings>) => {
+    dispatch({ type: "settingsChanged", patch });
+  }, []);
 
+  const clearOutput = useCallback(() => {
+    dispatch({ type: "settingsChanged", patch: { outputDir: null } });
+  }, []);
+
+  /* --------------------------------------------------------------- convert */
+
+  const handleConvert = useCallback(async () => {
+    if (convertingRef.current || state.files.length === 0) return;
+    convertingRef.current = true;
+    dispatch({ type: "conversionStarted", total: state.files.length });
+
+    const items = state.files.map((file) => ({
+      path: file.path,
+      root: file.root,
+      relative: file.relative,
+    }));
+
+    try {
+      const outcome = await api.convertFiles(items, state.settings);
+      dispatch({ type: "conversionFinished", outcome });
+    } catch (error) {
+      dispatch({ type: "conversionFailed", notice: toNotice(error, "conversion") });
+    } finally {
+      convertingRef.current = false;
+    }
+  }, [state.files, state.settings]);
+
+  const handleCancel = useCallback(async () => {
+    dispatch({ type: "cancelRequested" });
+    try {
+      await api.cancelConversion();
+    } catch {
+      dispatch({ type: "cancelRejected" });
+    }
+  }, []);
+
+  const reveal = useCallback(async (path: string) => {
+    try {
+      await api.revealPath(path);
+    } catch (error) {
+      dispatch({ type: "noticeShown", notice: toNotice(error, "reveal") });
+    }
+  }, []);
+
+  const requestThumb = useCallback((path: string) => {
+    dispatch({ type: "thumbnailRequested", path });
+  }, []);
+
+  /* ----------------------------------------------------------------- effects */
+
+  // A failed bootstrap read means the file on disk may still hold the user's
+  // profile (and the legacy key may still need importing). Writing the in-memory
+  // defaults on mount would destroy both, so only that initial render skips its
+  // save. Any user change replaces `state.settings` with a new object, which
+  // arms saving again; the identity comparison also survives StrictMode's
+  // double effect invocation.
+  const mountedSettingsRef = useRef(state.settings);
+  useEffect(() => {
+    const mountRender = mountedSettingsRef.current === state.settings;
+    mountedSettingsRef.current = state.settings;
+    if (mountRender && settingsLoadFailed) return;
+    saveSettings(state.settings);
+  }, [state.settings, settingsLoadFailed]);
+
+  useEffect(() => {
+    const notice = state.notice;
+    if (!notice || !shouldAutoExpire(notice.kind)) return;
+    const timer = setTimeout(() => dispatch({ type: "noticeExpired" }), 8000);
+    return () => clearTimeout(timer);
+  }, [state.notice]);
+
+  // Drag & drop: an external system, so it stays an effect and only dispatches.
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
@@ -192,12 +289,12 @@ export default function App() {
       .onDragDropEvent((event) => {
         const payload = event.payload;
         if (payload.type === "enter" || payload.type === "over") {
-          setDragging(true);
+          dispatch({ type: "dragEntered" });
         } else if (payload.type === "drop") {
-          setDragging(false);
+          dispatch({ type: "dragLeft" });
           if (payload.paths.length > 0) void addPaths(payload.paths);
         } else {
-          setDragging(false);
+          dispatch({ type: "dragLeft" });
         }
       })
       .then((stop) => {
@@ -211,110 +308,200 @@ export default function App() {
     };
   }, [addPaths]);
 
-  /* --------------------------------------------------------------- startup */
-
+  // Second-launch adoption: one mount-only listener, then the first process's
+  // own startup paths, then a drain for anything pushed before the listener
+  // existed. The listener is registered first, but `startupPaths` is invoked
+  // alongside it so the mount read is not deferred behind the registration; its
+  // result is awaited only after the listener is registered. Every rejection is
+  // swallowed: a failed drain leaves the buffer for the next launch.
   useEffect(() => {
     let cancelled = false;
-    api
-      .startupPaths()
-      .then((paths) => {
-        if (!cancelled && paths.length > 0) void addPaths(paths);
-      })
-      .catch(() => undefined);
+    let unlisten: (() => void) | undefined;
+
+    const adopt = (paths: string[]) => {
+      if (cancelled || paths.length === 0) return;
+      void addPathsRef.current(paths);
+    };
+
+    const drain = async () => {
+      try {
+        adopt(await api.takePendingPaths());
+      } catch {
+        // Nothing to adopt; the paths stay buffered for the next signal.
+      }
+    };
+
+    const registration = listen("single-instance", () => {
+      void drain();
+    }).catch(() => undefined);
+    const startup = api.startupPaths().catch(() => [] as string[]);
+
+    void (async () => {
+      const stop = await registration;
+      if (cancelled) {
+        // Cleanup already ran: an unlisten arriving afterwards is called now.
+        stop?.();
+      } else {
+        unlisten = stop;
+      }
+      const paths = await startup;
+      if (cancelled) return;
+      adopt(paths);
+      await drain();
+    })();
+
     return () => {
       cancelled = true;
+      unlisten?.();
     };
-  }, [addPaths]);
-
-  /* ------------------------------------------------------------ thumbnails */
-  const thumbQueue = useRef<string[]>([]);
-  const thumbActive = useRef(0);
-  const thumbSeen = useRef<Set<string>>(new Set());
-
-  const pumpThumbs = useCallback(() => {
-    while (thumbActive.current < 4 && thumbQueue.current.length > 0) {
-      const path = thumbQueue.current.shift() as string;
-      thumbActive.current += 1;
-      api
-        .loadThumbnail(path)
-        .then((url) => setThumbs((previous) => ({ ...previous, [path]: url })))
-        .catch(() => undefined)
-        .finally(() => {
-          thumbActive.current -= 1;
-          pumpThumbs();
-        });
-    }
   }, []);
 
+  // §6's primary predicate. It drives both the focus table's finished row and
+  // the single `data-primary="true"` marker in the rail or the banner; it is
+  // false while converting, for a cancelled batch, and when no output exists.
+  const showResultsPrimary =
+    state.phase === "finished" &&
+    state.summary !== null &&
+    !state.summary.cancelled &&
+    state.summary.firstOutput !== null;
+
+  // Focus follows the primary action (§5). One previous-state effect, ordered
+  // so the first matching transition wins; every other render moves nothing.
+  // The path snapshot lets a removal that leaves rows behind find the row that
+  // slid into the removed slot, and the notice flag lets a toast dismissal
+  // recover focus that would otherwise fall to <body>.
+  const previousFocus = useRef({
+    count: state.files.length,
+    paths: state.files.map((file) => file.path),
+    phase: state.phase,
+    hadSummary: state.summary !== null,
+    hadNotice: state.notice !== null,
+  });
   useEffect(() => {
-    for (const file of files) {
-      if (thumbSeen.current.has(file.path)) continue;
-      thumbSeen.current.add(file.path);
-      thumbQueue.current.push(file.path);
+    const previous = previousFocus.current;
+    const count = state.files.length;
+    const paths = state.files.map((file) => file.path);
+    const hadSummary = state.summary !== null;
+    const hadNotice = state.notice !== null;
+
+    const gainedFiles = previous.count === 0 && count > 0;
+    const lostFiles = previous.count > 0 && count === 0;
+    const removedPaths = previous.paths.filter((path) => !paths.includes(path));
+    const removedIndex =
+      removedPaths.length === 1 ? previous.paths.indexOf(removedPaths[0]) : -1;
+    const removedRow =
+      removedIndex >= 0 && count > 0 && count === previous.paths.length - 1;
+    const startedConverting =
+      previous.phase !== "converting" && state.phase === "converting";
+    const finishedConverting =
+      previous.phase === "converting" && state.phase === "finished";
+    const failedConverting =
+      previous.phase === "converting" &&
+      (state.phase === "idle" || state.phase === "estimating");
+    const dismissedSummary = previous.hadSummary && !hadSummary && state.phase === "finished";
+    // A dismissed toast unmounts its Dismiss button; the browser parks focus on
+    // <body>. Only recover in that case, so an auto-expired notice never steals
+    // focus from wherever the user actually is.
+    const active = document.activeElement;
+    const focusWasLost =
+      active === null ||
+      active === document.body ||
+      (active instanceof HTMLElement && !active.isConnected);
+    const dismissedNotice = previous.hadNotice && !hadNotice && focusWasLost;
+
+    previousFocus.current = {
+      count,
+      paths,
+      phase: state.phase,
+      hadSummary,
+      hadNotice,
+    };
+
+    if (gainedFiles) {
+      convertRef.current?.focus();
+    } else if (lostFiles && state.phase === "reading") {
+      dropZoneRef.current?.focus();
+    } else if (lostFiles) {
+      chooseImagesRef.current?.focus();
+    } else if (removedRow) {
+      // Focus the row that took the removed row's place (the next row, or the
+      // previous one when the last-in-list row was removed) so the keyboard
+      // stays in the list instead of restarting at the top of the document.
+      const targetPath = paths[Math.min(removedIndex, paths.length - 1)];
+      const target = Array.from(
+        document.querySelectorAll<HTMLButtonElement>("[data-remove-for]"),
+      ).find((button) => button.dataset.removeFor === targetPath);
+      (target ?? convertRef.current)?.focus();
+    } else if (startedConverting) {
+      cancelRef.current?.focus();
+    } else if (finishedConverting && showResultsPrimary) {
+      showResultsRef.current?.focus();
+    } else if (finishedConverting) {
+      convertRef.current?.focus();
+    } else if (failedConverting) {
+      convertRef.current?.focus();
+    } else if (dismissedSummary) {
+      convertRef.current?.focus();
+    } else if (dismissedNotice) {
+      if (state.phase === "converting") {
+        cancelRef.current?.focus();
+      } else if (showResultsPrimary) {
+        showResultsRef.current?.focus();
+      } else if (count > 0) {
+        convertRef.current?.focus();
+      } else {
+        const choose = chooseImagesRef.current;
+        if (choose && !choose.disabled) choose.focus();
+        else dropZoneRef.current?.focus();
+      }
     }
-    pumpThumbs();
-  }, [files, pumpThumbs]);
+  }, [state.files, state.phase, state.summary, state.notice]);
 
-  /* -------------------------------------------------------------- estimating */
-
-  const estimateKey = useMemo(
-    () =>
-      JSON.stringify({
-        files: files.map((file) => [file.path, file.width, file.height, file.bytes]),
-        format: settings.format,
-        quality: settings.quality,
-        maxDimension: settings.maxDimension,
-      }),
-    [files, settings.format, settings.quality, settings.maxDimension],
-  );
-
+  // Thumbnail pump: four in flight, fed only from the reducer's queue. The
+  // start action is idempotent, so a stale re-run cannot duplicate a fetch.
   useEffect(() => {
-    if (files.length === 0) {
-      setEstimate(null);
-      setEstimating(false);
-      return;
+    const capacity = 4 - state.thumbInFlight.length;
+    if (capacity <= 0 || state.thumbQueue.length === 0) return;
+    const paths = state.thumbQueue.slice(0, capacity);
+    dispatch({ type: "thumbnailsStarted", paths });
+    for (const path of paths) {
+      api
+        .loadThumbnail(path)
+        .then((url) => dispatch({ type: "thumbnailLoaded", path, url }))
+        .catch(() => dispatch({ type: "thumbnailFailed", path }));
     }
-    if (phase === "converting" || phase === "done") return;
+  }, [state.thumbQueue, state.thumbInFlight]);
 
-    const sequence = ++estimateSeq.current;
-    setEstimating(true);
+  // Estimate lifecycle: the 450 ms debounce is unchanged. The reducer owns
+  // staleness (request id and key), so this effect only mints an id and reports.
+  useEffect(() => {
+    if (state.phase !== "estimating") return;
+    const requestId = ++estimateSeq.current;
+    const key = state.estimateKey;
+    dispatch({ type: "estimateRequested", requestId, key });
+
     const timer = setTimeout(() => {
       api
         .estimateSize(
-          files.map((file) => ({
+          state.files.map((file) => ({
             path: file.path,
             width: file.width,
             height: file.height,
           })),
-          settings,
+          state.settings,
         )
-        .then((result) => {
-          if (sequence === estimateSeq.current) setEstimate(result);
-        })
-        .catch(() => {
-          if (sequence === estimateSeq.current) setEstimate(null);
-        })
-        .finally(() => {
-          if (sequence === estimateSeq.current) setEstimating(false);
-        });
+        .then((result) => dispatch({ type: "estimateSucceeded", requestId, key, result }))
+        .catch(() => dispatch({ type: "estimateFailed", requestId }));
     }, 450);
 
     return () => clearTimeout(timer);
-    // estimateKey captures files + settings; phase gates the work.
-  }, [estimateKey, phase]);
-
-  /* --------------------------------------------------------------- converting */
+  }, [state.phase, state.estimateKey]);
 
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
     listen<ProgressEvent>("convert-progress", ({ payload }) => {
-      setProgress({ completed: payload.completed, total: payload.total });
-      setFiles((previous) =>
-        previous.map((file) =>
-          file.path === payload.path ? applyOutcome(file, payload.outcome) : file,
-        ),
-      );
+      dispatch({ type: "conversionProgress", event: payload });
     })
       .then((stop) => {
         if (disposed) stop();
@@ -327,64 +514,8 @@ export default function App() {
     };
   }, []);
 
-  const handleConvert = useCallback(async () => {
-    if (convertingRef.current || files.length === 0) return;
-    convertingRef.current = true;
-
-    setSummary(null);
-    setCancelling(false);
-    setPhase("converting");
-    setProgress({ completed: 0, total: files.length });
-    setFiles((previous) =>
-      previous.map((file) => ({ ...file, status: "pending", result: null, error: null })),
-    );
-
-    const items = files.map((file) => ({
-      path: file.path,
-      root: file.root,
-      relative: file.relative,
-    }));
-    const inputBytes = files.reduce((sum, file) => sum + file.bytes, 0);
-
-    try {
-      const outcome = await api.convertFiles(items, settings);
-      const byPath = new Map(outcome.results.map((result) => [result.path, result]));
-      setFiles((previous) =>
-        previous.map((file) => {
-          const result = byPath.get(file.path);
-          return result ? applyOutcome(file, result) : file;
-        }),
-      );
-
-      const succeeded = outcome.results.filter((result) => !result.error && !result.cancelled);
-      setSummary({
-        converted: succeeded.length,
-        failed: outcome.results.filter((result) => result.error).length,
-        cancelled: outcome.cancelled,
-        outputBytes: succeeded.reduce((sum, result) => sum + (result.outputBytes ?? 0), 0),
-        inputBytes,
-        firstOutput: succeeded.find((result) => result.outputPath)?.outputPath ?? null,
-      });
-      setPhase("done");
-    } catch (error) {
-      setPhase("idle");
-      setNotice({ kind: "error", text: String(error) });
-    } finally {
-      convertingRef.current = false;
-      setProgress(null);
-      setCancelling(false);
-    }
-  }, [files, settings]);
-
-  const handleCancel = useCallback(async () => {
-    setCancelling(true);
-    try {
-      await api.cancelConversion();
-    } catch {
-      setCancelling(false);
-    }
-  }, []);
-
+  // Rebound on phase and notice changes so the Escape ladder reads current
+  // state. A picker owns the keyboard while it is open.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const modifier = event.ctrlKey || event.metaKey;
@@ -394,62 +525,65 @@ export default function App() {
       } else if (modifier && event.key.toLowerCase() === "o") {
         event.preventDefault();
         void pickFiles();
-      } else if (event.key === "Escape" && phaseRef.current === "converting") {
-        event.preventDefault();
-        void handleCancel();
+      } else if (event.key === "Escape") {
+        if (pickerBusy.current) return;
+        if (state.phase === "converting") {
+          event.preventDefault();
+          void handleCancel();
+        } else if (state.notice) {
+          event.preventDefault();
+          dispatch({ type: "noticeExpired" });
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleConvert, handleCancel, pickFiles]);
-
-  const reveal = useCallback(async (path: string) => {
-    try {
-      await api.revealPath(path);
-    } catch (error) {
-      setNotice({ kind: "error", text: String(error) });
-    }
-  }, []);
-
-  const updateSettings = useCallback((patch: Partial<Settings>) => {
-    if (phaseRef.current === "converting") return;
-    setSettings((previous) => ({ ...previous, ...patch }));
-    setPhase("idle");
-    setSummary(null);
-    setFiles((previous) =>
-      previous.map((file) => ({ ...file, status: "pending", result: null, error: null })),
-    );
-  }, []);
-
-  const clearOutput = useCallback(() => {
-    updateSettings({ outputDir: null });
-  }, [updateSettings]);
+  }, [state.phase, state.notice, handleConvert, handleCancel, pickFiles]);
 
   /* ------------------------------------------------------------------ derived */
 
   const totalInputBytes = useMemo(
-    () => files.reduce((sum, file) => sum + file.bytes, 0),
-    [files],
+    () => state.files.reduce((sum, file) => sum + file.bytes, 0),
+    [state.files],
   );
 
-  const estimateFor = useCallback(
-    (file: FileItem): number | null => {
-      if (!estimate || file.width == null || file.height == null) return null;
-      const pixels = targetPixels(file.width, file.height, settings.maxDimension);
-      return Math.round(estimate.bytesPerPixel * pixels);
-    },
-    [estimate, settings.maxDimension],
+  const estimateReady =
+    state.estimate !== null && state.estimate.key === state.estimateKey && !state.estimate.pending;
+
+  const shownEstimate = useMemo(() => {
+    const slot = state.estimate;
+    if (!slot?.result) return null;
+    return estimateFor(state.estimateKey, { key: slot.key, result: slot.result });
+  }, [state.estimate, state.estimateKey]);
+
+  // No result has settled for the current input set yet, or one is being
+  // recomputed: the card shows its loading state from the moment settings
+  // change, not a frame later.
+  const estimatePending =
+    state.files.length > 0 &&
+    state.phase !== "converting" &&
+    state.phase !== "finished" &&
+    !estimateReady;
+
+  const estimateByPath = useMemo(
+    () => estimateIndex(shownEstimate?.items ?? []),
+    [shownEstimate],
+  );
+
+  const fileEstimate = useCallback(
+    (file: FileItem): number | null => estimateByPath.get(file.path) ?? null,
+    [estimateByPath],
   );
 
   const actualBytes =
-    phase === "done"
-      ? files.reduce((sum, file) => sum + (file.result?.bytes ?? 0), 0)
+    state.phase === "finished"
+      ? state.files.reduce((sum, file) => sum + (file.result?.bytes ?? 0), 0)
       : null;
-  const actualCount = files.filter((file) => file.status === "done").length;
+  const actualCount = state.files.filter((file) => file.status === "done").length;
 
   const percent =
-    progress && progress.total > 0
-      ? Math.min(100, Math.round((progress.completed / progress.total) * 100))
+    state.progress && state.progress.total > 0
+      ? Math.min(100, Math.round((state.progress.completed / state.progress.total) * 100))
       : 0;
 
   return (
@@ -460,7 +594,7 @@ export default function App() {
           <span className="brand-name">HEIC Image Converter</span>
         </div>
         <div className="topbar-right">
-          {scanning && (
+          {state.phase === "reading" && (
             <span className="scanning">
               <Spinner size={13} /> Reading folder…
             </span>
@@ -472,49 +606,59 @@ export default function App() {
         </div>
       </header>
 
-      {phase === "converting" && (
+      {state.phase === "converting" && (
         <div className="top-progress">
           <div className="top-progress-bar" style={{ width: `${percent}%` }} />
         </div>
       )}
 
-      {files.length === 0 ? (
+      {state.files.length === 0 ? (
         <main className="main empty">
-          <DropZone onPickFiles={pickFiles} onPickFolder={pickFolder} busy={scanning} />
+          <DropZone
+            onPickFiles={pickFiles}
+            onPickFolder={pickFolder}
+            busy={state.phase === "reading"}
+            chooseRef={chooseImagesRef}
+            containerRef={dropZoneRef}
+          />
         </main>
       ) : (
         <main className="main">
           <div className="workspace">
-            {summary && (
+            {state.summary && (
               <SummaryBanner
-                summary={summary}
+                summary={state.summary}
+                failedFiles={state.files.filter((file) => file.status === "error")}
                 onReveal={reveal}
-                onDismiss={() => setSummary(null)}
+                onDismiss={() => dispatch({ type: "summaryDismissed" })}
+                showResultsPrimary={showResultsPrimary}
+                showResultsRef={showResultsRef}
               />
             )}
             <FileList
-              files={files}
-              thumbs={thumbs}
-              estimateFor={estimateFor}
+              files={state.files}
+              thumbs={state.thumbs}
+              estimateFor={fileEstimate}
               totalBytes={totalInputBytes}
-              scanning={scanning}
-              busy={phase === "converting"}
+              scanning={state.phase === "reading"}
+              busy={state.phase === "converting"}
               onPickFiles={pickFiles}
               onPickFolder={pickFolder}
               onClear={clearAll}
               onRemove={removeFile}
               onReveal={reveal}
+              onVisible={requestThumb}
             />
           </div>
           <SettingsRail
-            settings={settings}
-            phase={phase}
-            fileCount={files.length}
+            settings={state.settings}
+            phase={state.phase}
+            fileCount={state.files.length}
             inputBytes={totalInputBytes}
-            estimate={estimate}
-            estimating={estimating}
-            progress={progress}
-            cancelling={cancelling}
+            estimate={shownEstimate}
+            estimating={estimatePending}
+            progress={state.progress}
+            cancelling={state.cancelling}
             actualBytes={actualBytes}
             actualCount={actualCount}
             onChange={updateSettings}
@@ -522,20 +666,40 @@ export default function App() {
             onClearOutput={clearOutput}
             onConvert={handleConvert}
             onCancel={handleCancel}
+            convertPrimary={!showResultsPrimary}
+            convertRef={convertRef}
+            cancelRef={cancelRef}
           />
         </main>
       )}
 
-      {notice && (
-        <div className={`toast ${notice.kind}`} role="status">
-          <span>{notice.text}</span>
-          <button className="icon-btn" onClick={() => setNotice(null)} title="Dismiss">
+      {state.notice && (
+        <div className={`toast ${state.notice.kind}`} role="status">
+          <div>
+            <div className="toast-body">{state.notice.text}</div>
+            {state.notice.advice && (
+              <div className="toast-advice">{state.notice.advice}</div>
+            )}
+            {state.notice.detail && (
+              <div className="toast-detail">
+                <details>
+                  <summary>Details</summary>
+                  <code>{state.notice.detail}</code>
+                </details>
+              </div>
+            )}
+          </div>
+          <button
+            className="icon-btn"
+            onClick={() => dispatch({ type: "noticeExpired" })}
+            title="Dismiss"
+          >
             <IconX size={14} />
           </button>
         </div>
       )}
 
-      <div className={`drop-overlay ${dragging ? "visible" : ""}`}>
+      <div className={`drop-overlay ${state.dragging ? "visible" : ""}`}>
         <div className="drop-overlay-inner">
           <IconDrop size={36} />
           <strong>Drop to add</strong>

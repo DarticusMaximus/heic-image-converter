@@ -1,14 +1,23 @@
+import type { Ref } from "react";
 import { IconDrop, IconFiles, IconFolder, IconShield } from "./Icons";
 
 interface Props {
   onPickFiles: () => void;
   onPickFolder: () => void;
   busy: boolean;
+  chooseRef: Ref<HTMLButtonElement>;
+  containerRef: Ref<HTMLDivElement>;
 }
 
-export function DropZone({ onPickFiles, onPickFolder, busy }: Props) {
+export function DropZone({
+  onPickFiles,
+  onPickFolder,
+  busy,
+  chooseRef,
+  containerRef,
+}: Props) {
   return (
-    <div className="dropzone">
+    <div className="dropzone" ref={containerRef} tabIndex={-1}>
       <div className="dropzone-glow" />
       <div className="dropzone-icon">
         <IconDrop size={30} />
@@ -19,11 +28,23 @@ export function DropZone({ onPickFiles, onPickFolder, busy }: Props) {
         folder &mdash; subfolders included.
       </p>
       <div className="dropzone-actions">
-        <button className="btn primary" onClick={onPickFiles} disabled={busy}>
+        <button
+          className="btn primary"
+          data-primary="true"
+          onClick={onPickFiles}
+          disabled={busy}
+          title={busy ? "Wait for the files to finish reading" : undefined}
+          ref={chooseRef}
+        >
           <IconFiles size={18} />
           Choose images
         </button>
-        <button className="btn" onClick={onPickFolder} disabled={busy}>
+        <button
+          className="btn"
+          onClick={onPickFolder}
+          disabled={busy}
+          title={busy ? "Wait for the files to finish reading" : undefined}
+        >
           <IconFolder size={18} />
           Choose folder
         </button>
