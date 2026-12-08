@@ -130,7 +130,7 @@ remove_tree() {
     "$engine" run --rm -v "$(dirname -- "$target"):/w" "$image_tag" \
       bash -c 'rm -rf -- "/w/$1"' _ "$(basename -- "$target")" >/dev/null 2>&1 || true
   fi
-  [[ -e "$target" ]]
+  [[ ! -e "$target" ]]
 }
 
 cleanup() {
@@ -140,6 +140,7 @@ cleanup() {
     "$engine" rm -f "$container_name" >/dev/null 2>&1 || true
   fi
   if [[ "$status" -eq 0 ]]; then
+    rm -f -- "$pkg_dir/build.log" 2>/dev/null || true
     remove_tree "$pkg_dir/src" || printf 'appimage: warning: could not remove %s\n' "$pkg_dir/src" >&2
     remove_tree "$pkg_dir/out" || printf 'appimage: warning: could not remove %s\n' "$pkg_dir/out" >&2
     if [[ "$created_pkg_dir" -eq 1 ]]; then
