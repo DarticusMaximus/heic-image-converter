@@ -1330,6 +1330,7 @@ stand as observed.
    `ureq` appears only as a build-dependency of `heif-rs` (it fetches codec
    binaries at build time), and `reqwest` appears only in Tauri's cross-target
    graph, not in the Linux build. No runtime capture has been performed.
+   (superseded 2026-12-08 — see the No-network proof in docs/BUILD.md)
    Evidence: `src-tauri/tauri.conf.json`, `cargo tree -i ureq`,
    `cargo tree --target all -i reqwest`, and this run's build record. Owning
    stage: 04 (portable Linux delivery owns CSP tightening, the runtime capture,
