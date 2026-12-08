@@ -840,6 +840,71 @@ which point the per-format rule and `MAX_ICC_BYTES` need re-deriving.
 
 ---
 
+## D26 — The Linux AppImage is built on Ubuntu 24.04, and fuse3 is a prerequisite
+
+**Context.** A Linux binary's glibc floor is the oldest system it can run on.
+The AppImage built on the development host (Arch, glibc 2.44) requires
+`GLIBC_2.43`/`GLIBC_2.44` and aborts on Ubuntu 24.04 before a window appears,
+so nothing a host build produces is distributable. Tauri's guidance is to build
+on the oldest base that still has WebKitGTK 4.1; the PM chose Ubuntu 24.04 as the
+floor, so the base is 24.04 and its glibc 2.39 is the
+ceiling. Separately, the AppImage runtime is a static musl binary that mounts its
+own squashfs through a `fusermount` helper on `PATH`, so FUSE is the one runtime
+dependency the artifact cannot bundle. And a bare `ubuntu:24.04` container is
+missing the libraries linuxdeploy deliberately leaves to the host desktop, so it
+is not a fair launch test.
+
+**Decision.** Build and test the artifact in two images pinned to digest
+`ubuntu@sha256:168a88cc…c391` (24.04.5 LTS, glibc 2.39), with Rust `1.100.1`,
+Node `v22.23.5` verified against its checksum, and `libclang-dev` for the
+`heif-rs` bindgen step:
+
+- **Build image** `heic-appimage-build:168a88cc61bd` — the Linux build
+  dependencies, Rust, and Node; the artifact is built from `HEAD` with `git
+  archive` and the gate refuses a dirty tree.
+- **Clean-box image** `heic-appimage-clean:168a88cc61bd` — the same digest plus
+  `ubuntu-desktop-minimal fuse3 xvfb xdotool fonts-dejavu-core`, no app package,
+  and `tester` (uid 1000, no sudo group). The stock desktop metapackage is the
+  definition of "supported": it supplies GTK, WebKit, fontconfig, freetype, EGL,
+  and X11, which is exactly what a real 24.04 install has.
+- **`fuse3` is a documented prerequisite**, not an assumption. The clean run
+  asserts `fusermount3` and a usable `/dev/fuse` as `tester` before launch, and
+  the extra capability the container gets is `--cap-add SYS_ADMIN` — the one the
+  setuid `fusermount3` helper needs to mount. The app itself runs as uid 1000
+  with zero effective capabilities; the default seccomp profile and AppArmor are
+  untouched, and `WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS` is never set.
+
+The ceiling is a checked number: `scripts/appimage/check.sh` fails any ELF under
+`usr/` requiring a symbol above `GLIBC_2.39`, fails closed on an ELF it cannot
+read, and runs a selftest over committed `readelf` captures on every check.
+
+**Consequences.** The gate is `scripts/ci.sh package` — build, check, clean run,
+in that order. It is not part of `all` and has no CI job, because it needs a
+container engine, the network, and about 12 GiB of scratch space. The artifact is
+repeatable from the pins and the committed tree, not bit-identical: `linuxdeploy`
+and the AppImage output plugin are downloaded by the bundler and unpinned, and
+apt floats within 24.04, so the run records the tool versions and hashes that
+actually produced the bytes. The image tag is keyed on the base digest only, so a
+Dockerfile change needs `docker rmi` before it takes effect. A host build is a
+smoke test at best and is never handed out. The notice assertion (feature 04),
+the network capture (feature 03), and the production CSP rebuild (feature 05) are
+still owed; this decision covers the floor, the clean-box definition, and the
+FUSE prerequisite only.
+
+**Alternatives.** Build on 22.04 for a lower glibc floor (rejected: the PM set
+24.04 as the desktop the artifact has to run on), use a bare `ubuntu:24.04` as
+the test image (rejected: it reports missing host libraries as an app defect),
+ship `libfuse2` or an extract-and-run wrapper (rejected: the static runtime
+already avoids `libfuse2`, and extract-and-run is a manual workaround, not an
+install story), or run the clean box as root with a relaxed sandbox (rejected: it
+would test a user nobody has).
+
+**Revisit if.** The supported desktop floor moves, the base digest is bumped
+without re-deriving the ceiling, or a 24.04 desktop stops shipping `fuse3` by
+default.
+
+---
+
 ## Open questions for the PM
 
 1. ~~Is metadata preservation a feature or a non-goal? (Affects D8 and the

@@ -79,6 +79,13 @@ On the Rust side, `scripts/ci.sh offline` proves the test gate builds and tests 
 `git clone` of HEAD with no route to the network; `npm ci`, Vite, and the Tauri
 release build are outside that claim ([details](docs/BUILD.md#offline-builds)).
 
+The one Linux file that is meant to be handed out is built by
+`scripts/ci.sh package`: a pinned Ubuntu 24.04 container for a glibc 2.39 floor,
+an artifact check, then a launch as an unprivileged user in a stock-desktop
+container. It is not part of `all`, needs a container engine and about 12 GiB of
+scratch space, and only runs on a committed tree
+([details](docs/BUILD.md#the-distributable-appimage)).
+
 ### Windows and macOS
 
 Cross-compiling a Tauri app from Linux is not practical (WebView2, signing,

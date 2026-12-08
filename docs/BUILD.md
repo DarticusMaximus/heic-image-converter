@@ -279,6 +279,7 @@ scripts/ci.sh frontend   # npm test, then npm run build
 scripts/ci.sh rust       # cargo fmt --check, then cargo test --locked (in src-tauri)
 scripts/ci.sh build      # npm run tauri -- build --no-bundle -- --locked
 scripts/ci.sh offline    # clone HEAD and prove the Rust gate with no route to the network (not part of `all`)
+scripts/ci.sh package    # build the distributable AppImage from HEAD in a pinned 24.04 image, check it, launch it (not part of `all`)
 scripts/ci.sh all        # trust, then frontend, then rust, then build; stops at the first failure
 ```
 
@@ -319,6 +320,10 @@ The gate inventory, and where each one runs:
   [Cross-platform builds](#cross-platform-builds)). It is not part of `all`, and
   it refuses to run with `HEIF_BINARIES_DIR` or `CARGO_TARGET_DIR` set (see
   [Offline builds](#offline-builds)).
+- **Package** — `scripts/ci.sh package` builds the distributable AppImage from
+  `HEAD` inside the pinned image, checks it, then launches it as uid 1000 in the
+  clean desktop image. It is not part of `all` and has no CI job; see
+  [The distributable AppImage](#the-distributable-appimage).
 
 What the trust gate asserts is deliberately narrow: it owns the committed
 archives' bytes, the extracted libraries and `include/` trees, the bindings
@@ -602,6 +607,9 @@ src-tauri/target/release/bundle/appimage/HEIC Image Converter_*.AppImage  # ~105
 The AppImage is large because it bundles the GTK/WebKit support libraries it
 needs to run on systems without them. The deb/rpm rely on system packages.
 
+That host-built AppImage is not the distributable one: it carries this host's
+glibc floor. See [The distributable AppImage](#the-distributable-appimage).
+
 Bundle settings live in `src-tauri/tauri.conf.json`: product name, identifier,
 window size, CSP, targets, category, license, icons. Changing the bundle
 identifier moves the settings file (`settings.json` under the app config
@@ -614,6 +622,206 @@ interfaces the dialog plugin already uses). Without it a second launch cannot
 reach the running window. The `.deb`/`.rpm`/AppImage packages must also pull in
 or document the XDG-portal backend and `zenity`; the picker is the desktop's
 portal dialog, and a missing prerequisite cancels silently.
+
+## The distributable AppImage
+
+`scripts/ci.sh package` is the only path that produces an AppImage meant to
+leave the machine. It builds from a committed tree inside a pinned Ubuntu 24.04
+container, checks the artifact, then launches it as an unprivileged user in a
+stock-desktop container and converts three fixtures. It is not part of `all`
+and has no GitHub Actions job: it needs a container engine, the network (the
+bundler downloads `linuxdeploy`), and about 12 GiB of scratch space on every
+run.
+
+### The floor: Ubuntu 24.04, glibc 2.39
+
+glibc ties a Linux binary to the oldest system it can run on. The AppImage this
+host builds with `npm run tauri build` requires `GLIBC_2.43`/`GLIBC_2.44` and
+aborts on Ubuntu 24.04 (glibc 2.39) before a window appears. The desktop the
+artifact has to run on is a stock Ubuntu 24.04, so it is built inside a pinned
+24.04 image and the check refuses any bundled ELF that asks for a symbol above
+`GLIBC_2.39`. Changing the base digest, the Rust or Node pin, the artifact's
+name, or that ceiling is a decision (D26), not a tidy-up.
+
+The pins live in `scripts/appimage/pins.env`:
+
+| Pin | Value |
+|---|---|
+| base image | `ubuntu@sha256:168a88cc…c391` (24.04.5 LTS, glibc 2.39) |
+| Rust | `1.100.1` |
+| Node | `v22.23.5`, verified against `NODE_SHA256` before it is unpacked |
+| `libclang-dev` | in the build image; the `heif-rs` build script needs it for bindgen |
+
+The image tag is `heic-appimage-build:<first 12 hex of the base digest>`, which
+is `heic-appimage-build:168a88cc61bd` for this pin. The tag is derived from the
+base digest alone and the image is rebuilt only when that tag is absent, so a
+Dockerfile edit on its own changes nothing — the next run silently reuses the
+old image. Remove the tag first:
+
+```bash
+docker rmi heic-appimage-build:168a88cc61bd
+```
+
+### The gate
+
+```bash
+scripts/ci.sh package
+```
+
+It requires a container engine (`HIC_CONTAINER_ENGINE`, default `docker`, else
+`podman`) and the host tools `git`, `tar`, `sha256sum`, `file`, `readelf`; the
+host toolchain is never used. It refuses a dirty tree (`git status --porcelain`
+must print nothing) because the artifact is built from `HEAD` with `git
+archive`, so uncommitted work is not certified.
+
+`CI_PACKAGE_DIR` picks the workspace and defaults to
+`${TMPDIR:-/tmp}/heic-package.XXXXXX`. It must be **outside the repository**,
+empty or absent, and needs about 12 GiB free (below that it warns and the build
+may run out of space). Point it at a disk-backed path when the default `/tmp`
+is a small tmpfs:
+
+```bash
+CI_PACKAGE_DIR="$HOME/.cache/heic-package" scripts/ci.sh package
+```
+
+Three steps run in order, stopping at the first failure:
+
+1. **Build** — `scripts/appimage/build.sh` exports `HEAD`, builds
+   `scripts/appimage/Dockerfile` from the pins when its tag is absent, and runs
+   `npm ci` then `npm run tauri -- build --bundles appimage -- --locked` as root
+   in the container. Tauri runs linuxdeploy with `--appimage-extract-and-run`,
+   so the tool AppImages are not FUSE-mounted. On failure the workspace is kept
+   for inspection; on success the clone, the container, and the workspace are
+   removed.
+2. **Check** — `scripts/appimage/check.sh` over the artifact (below).
+3. **Clean run** — `scripts/appimage/clean-run.sh` launches it as uid 1000 in
+   the clean image (below).
+
+The artifact is copied out of Tauri's bundle directory and renamed:
+
+```
+src-tauri/target/appimage/heic-image-converter-0.1.0-x86_64.AppImage
+src-tauri/target/appimage/heic-image-converter-0.1.0-x86_64.AppImage.sha256
+```
+
+`0.1.0` is the `[package] version` in `src-tauri/Cargo.toml`, read by both the
+build and the check, so a filename carrying any other version fails the gate.
+The build also prints the certified `HEAD`, the base digest, the Rust, Node, and
+WebKitGTK versions that ran, the AppImage runtime commit, and the SHA-256 of the
+`linuxdeploy` and AppImage output-plugin files the bundler downloaded.
+
+### What the check proves
+
+`scripts/appimage/check.sh <path>` fails closed and names the file and the value
+it is unhappy about. It asserts:
+
+- the path is a regular, executable, non-symlink file whose name ends
+  `.AppImage`;
+- `file` reports a 64-bit x86-64 ELF PIE, and `readelf -d` lists no
+  `libfuse.so.2` — the bundled runtime is the static musl one and needs no
+  `libfuse2`; every other `NEEDED` entry is printed;
+- `--appimage-version` exits 0 and prints a runtime version;
+- `--appimage-extract` yields exactly one `.desktop` entry, with
+  `Name=HEIC Image Converter`, `Terminal=false`, and a `Categories` list that
+  contains `Utility`; `Exec` and `Icon` are non-empty, and the program named by
+  `Exec` exists under `usr/bin/`;
+- `usr/bin/heic-image-converter` is present and executable, and a PNG icon sits
+  at the AppDir root;
+- every ELF under `usr/` requires nothing above `GLIBC_2.39`, the sweep reports a
+  non-zero ELF count, and an ELF that `file` or `readelf` cannot read fails the
+  check instead of being skipped;
+- the size is 60–250 MB (a bundle that silently dropped GTK/WebKit is ~15 MB);
+- the filename carries the `Cargo.toml` package version.
+
+The glibc sweep reads `readelf --version-info` text, so it can be exercised
+without a bad artifact. `scripts/appimage/check.sh --selftest` runs it over two
+committed captures in `scripts/appimage/tests/`: one with `GLIBC_2.43`/`2.44`
+that must be rejected against 2.39, and one at 2.39 that must pass. It also
+proves the comparison is numeric (`GLIBC_2.4` sorts below `GLIBC_2.39`), so a
+string compare cannot pass by luck. The selftest runs on every check, not only
+on request.
+
+### The one host prerequisite: fuse3
+
+The artifact cannot bundle FUSE. The AppImage runtime mounts its own squashfs
+through a `fusermount` helper it locates on `PATH`, so the target machine needs
+the `fuse3` package — `fusermount3` on `PATH` plus a usable `/dev/fuse`. On
+Ubuntu that is `sudo apt-get install fuse3`; the device is present on a normal
+desktop, and a locked-down kernel or a container without `/dev/fuse` is the
+exception. It does not need root to mount, `libfuse2`, or an
+`--appimage-extract` workaround.
+
+### The clean box
+
+The clean image is a second Dockerfile on the same pinned digest:
+
+```
+scripts/appimage/clean-box.Dockerfile   # heic-appimage-clean:168a88cc61bd
+```
+
+It installs `--no-install-recommends ubuntu-desktop-minimal fuse3 xvfb xdotool
+fonts-dejavu-core` and nothing app-specific, and creates `tester` (uid 1000,
+home `/home/tester`, no sudo group). `ubuntu-desktop-minimal` is there because
+that is the fair test: linuxdeploy deliberately leaves GTK, WebKit, fontconfig,
+freetype, EGL, and X11 to the host desktop, and a bare `ubuntu:24.04` container
+does not have them. A stock desktop does. Testing against a bare container would
+prove a failure no real user sees.
+
+`scripts/appimage/clean-run.sh <path>` runs that container as `--user 1000:1000`,
+mounts the artifact and the three fixtures read-only, stages copies under
+`/home/tester`, starts `Xvfb :99`, and launches the artifact **from /** with the
+photos directory as its only argument. It then:
+
+1. asserts, as `tester`, that `fusermount3` is on `PATH` and that `/dev/fuse`
+   exists, is readable and writable, and can be opened — failing before launch
+   with the missing prerequisite named;
+2. waits up to 30 s for a window titled `HEIC Image Converter`, dumping the app
+   log when none appears;
+3. focuses the window with `xdotool windowfocus` (Xvfb runs no window manager, so
+   `windowactivate` cannot work) and sends `ctrl+Return`, repeating at most
+   twice while no output exists;
+4. polls up to 60 s for `photo.jpg`, `rotated.jpg`, and
+   `mix-08-screenshot.jpg`, asserting each is non-empty and begins with
+   `FF D8 FF`;
+5. asserts the three source hashes are unchanged and the app process is still
+   alive.
+
+The host needs `/dev/fuse` too, and the scripts check for it. The container gets
+`--device /dev/fuse` and `--cap-add SYS_ADMIN`: the default capability set drops
+the one capability the setuid `fusermount3` helper needs in order to mount. The
+app itself runs as uid 1000 with zero effective capabilities, the default seccomp
+profile stays in place, AppArmor is untouched, and
+`WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS` is never set.
+
+### Repeatable, not bit-identical
+
+The bundler downloads `linuxdeploy` and the AppImage output plugin at build time
+and Tauri pins neither; apt floats within 24.04. Two runs from the same pinned
+base, Rust, Node, and committed tree therefore produce an equivalent artifact,
+not the same bytes. The record names what actually ran — the `HEAD` SHA, the base
+digest, the tool versions, the runtime commit, and the downloaded tools'
+SHA-256 — so a moved toolchain is visible instead of silent. A changed hash is
+not by itself a failure; an unexplained change is.
+
+### Do not hand out a host build
+
+`npm run tauri build` on this Arch host still produces an AppImage, and it still
+requires `GLIBC_2.43`/`GLIBC_2.44`; it aborts on Ubuntu 24.04. It is fine for a
+local smoke test and must not be distributed. The container build is the only
+distributable Linux artifact.
+
+### What this feature does not cover
+
+- **Licence notices.** The check does not read `THIRD-PARTY-NOTICES.md`; the
+  notice assertion is feature 04 of stage 04.
+- **Network capture.** The clean run proves the window launches and converts; it
+  does not capture the app's network traffic. That is feature 03.
+- **The production CSP.** The artifact is built with the current
+  `tauri.conf.json` CSP, which still carries the Vite dev origins. Rebuilding
+  under the tightened production CSP is feature 05.
+
+Packaging is the whole change: no conversion, UI, settings, metadata, or IPC
+behavior moves with it.
 
 ## Cross-platform builds
 
