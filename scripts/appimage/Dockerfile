@@ -13,6 +13,7 @@ RUN apt-get update \
         patchelf \
         libgtk-3-dev \
         libsoup-3.0-dev \
+        libclang-dev \
         build-essential \
         pkg-config \
         libssl-dev \
