@@ -16,12 +16,16 @@ Subcommands:
             and needs about 8 GiB free; point it at a disk-backed path when the default is a small
             tmpfs. Refuses to run when HEIF_BINARIES_DIR or CARGO_TARGET_DIR is set, because either
             one changes which codec bytes and which build tree a PASS would describe
-  package   Build the distributable AppImage from HEAD inside the pinned image, check it, then
-            launch it as uid 1000 in the clean desktop image and wait for its window.
-            Not part of `all`. Needs a container engine (HIC_CONTAINER_ENGINE, default docker,
-            else podman) and git, tar, sha256sum, file, readelf. CI_PACKAGE_DIR picks the workspace
-            and needs about 12 GiB free; it must be outside the repository. Refuses a dirty tree:
-            the artifact is built from HEAD only
+  package   Build the distributable AppImage from HEAD inside the pinned image, check it,
+            then prove the runtime: launch it as uid 1000 in the clean desktop image with
+            the network removed and wait for its window, require the host audit of the
+            strace capture to PASS with zero IP sockets, require the parser selftest to
+            pass, and require the injected network control (a shim forced into the app with
+            LD_PRELOAD that opens an AF_INET connect) to make the audit FAIL after a
+            successful conversion. Not part of `all`. Local-only. Needs a container engine
+            (HIC_CONTAINER_ENGINE, default docker, else podman) and git, tar, sha256sum, file,
+            readelf. CI_PACKAGE_DIR picks the workspace and needs about 12 GiB free; it must be
+            outside the repository. Refuses a dirty tree: the artifact is built from HEAD only
   all       Run trust, then frontend, then rust, then build; stop at the first failure
 
 Options:
@@ -132,6 +136,43 @@ package() {
   [[ -x scripts/appimage/clean-run.sh ]] || die "package gate: scripts/appimage/clean-run.sh is missing or not executable; refusing to certify the artifact unlaunched"
   echo "==> Clean-box launch"
   scripts/appimage/clean-run.sh "$artifact"
+
+  echo "==> Network audit parser selftest"
+  scripts/appimage/network-audit.sh --selftest
+
+  echo "==> Injected network control (must fail)"
+  local inject_log inject_status=0
+  inject_log="$(mktemp "${TMPDIR:-/tmp}/heic-inject.XXXXXX")"
+  if scripts/appimage/clean-run.sh "$artifact" --inject-network >"$inject_log" 2>&1; then
+    rm -f "$inject_log"
+    die "package gate: the injected network call was not detected: clean-run.sh --inject-network exited 0"
+  else
+    inject_status=$?
+  fi
+
+  if ! grep -q '^network audit: FAIL' "$inject_log"; then
+    tail -n 40 "$inject_log" >&2
+    rm -f "$inject_log"
+    die "package gate: the injected run failed (exit $inject_status) without the network audit reporting a failure; an unrelated failure is not a detection"
+  fi
+  if ! grep -qF 'sin_addr=inet_addr("1.1.1.1")' "$inject_log"; then
+    tail -n 40 "$inject_log" >&2
+    rm -f "$inject_log"
+    die "package gate: the injected run failed (exit $inject_status) without the audit flagging the injected connect to 1.1.1.1:443; an unrelated failure is not a detection"
+  fi
+  if ! awk '
+    /^outputs: 3$/ { seen_outputs = NR }
+    /^network audit: FAIL/ { seen_fail = NR }
+    END { exit (seen_outputs && seen_fail && seen_outputs < seen_fail) ? 0 : 1 }
+  ' "$inject_log"; then
+    tail -n 40 "$inject_log" >&2
+    rm -f "$inject_log"
+    die "package gate: the injected run did not report three converted outputs before the audit failure; the control must fail after a successful conversion"
+  fi
+  rm -f "$inject_log"
+  echo "package gate: injected run exit $inject_status (expected non-zero, after 3 outputs)"
+  echo "network control: the injected call was detected"
+
   echo "package gate: PASS (artifact: $artifact)"
 }
 

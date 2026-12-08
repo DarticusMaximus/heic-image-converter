@@ -12,34 +12,71 @@ die() {
 
 usage() {
   cat <<'EOF'
-Usage: scripts/appimage/clean-run.sh <path-to-AppImage>
+Usage: scripts/appimage/clean-run.sh [--inject-network] <path-to-AppImage>
+       scripts/appimage/clean-run.sh <path-to-AppImage> --inject-network
 
-Launch the AppImage as an unprivileged user in the clean desktop image, prove a
-window appears, then send ctrl+Return and prove the three fixtures convert to
-three valid JPEGs with the sources byte-identical and the app still alive.
+Launch the AppImage as an unprivileged user in the clean desktop image with the
+container's network removed, refuse to certify unless /sys/class/net lists only
+lo and an outbound probe fails, prove a window appears, then send ctrl+Return
+and prove the three fixtures convert to three valid JPEGs with the sources
+byte-identical. The app runs under strace with a network and execve trace; the
+app is stopped with SIGTERM and SIGKILLed after 10 s if it does not exit, and the
+host audits the trace for IP sockets. A trace that did not cover the app and a
+WebKit helper, or that names AF_INET/AF_INET6, fails the run.
+
+  --inject-network  Negative control, valid only alongside exactly one artifact
+                    path. The run is identical except the app launch carries
+                    LD_PRELOAD=/usr/local/lib/hic-inject-connect.so, which forces
+                    an AF_INET connect to 1.1.1.1:443. The three outputs, the
+                    sources, the liveness check, and the shutdown still have to
+                    pass, after which the audit must fail on that record; the
+                    script exits with the audit's non-zero status. It refuses to
+                    run when the shim is absent or empty inside the image, so a
+                    missing shim cannot pass for a working injection.
 
 Environment:
   HIC_CONTAINER_ENGINE  Container engine (default: docker, else podman).
+  HIC_TRACE_COPY        Host path to copy the audited trace to before the work
+                        directory is removed. The trace is kept only when this is
+                        set; nothing outside the run retains it otherwise.
 
 The image installs ubuntu-desktop-minimal (the host libraries a stock Ubuntu
-24.04 desktop has), fuse3, xvfb, xdotool, and fonts-dejavu-core. The container
-runs as uid 1000; FUSE mounts need SYS_ADMIN, which the default capability set
-drops, so the container adds that one capability. The WebKit sandbox and the
-default seccomp profile stay enabled.
+24.04 desktop has), fuse3, xvfb, xdotool, strace, and fonts-dejavu-core. The
+container runs as uid 1000; FUSE mounts need SYS_ADMIN, which the default
+capability set drops, so the container adds that one capability. It runs with
+--network none. The WebKit sandbox and the default seccomp profile stay enabled.
+
+Tracing accommodation: the traced launch uses the AppImage runtime's
+extract-and-run mode (APPIMAGE_EXTRACT_AND_RUN=1). A setuid fusermount cannot
+mount while its process is ptraced, so the FUSE mount is skipped for the traced
+launch; the same artifact is extracted and run, and the app and its WebKit
+helpers are traced. The network block and the WebKit sandbox are unchanged.
 EOF
 }
 
-case "${1-}" in
-  "") usage >&2; exit 2 ;;
-  -h | --help) usage; exit 0 ;;
-  -*) die "clean-run: unknown option: $1" ;;
-  *)
-    [[ "$#" -eq 1 ]] || die "clean-run: expected exactly one artifact path"
-    artifact=$1
-    ;;
-esac
+artifact=""
+inject_network=0
+for arg in "$@"; do
+  case "$arg" in
+    -h | --help) usage; exit 0 ;;
+    --inject-network) inject_network=1 ;;
+    -*) die "clean-run: unknown option: $arg" ;;
+    *)
+      [[ -z "$artifact" ]] || die "clean-run: expected exactly one artifact path"
+      artifact=$arg
+      ;;
+  esac
+done
 
-for tool in realpath sha256sum awk stat; do
+if [[ -z "$artifact" ]]; then
+  if (( inject_network )); then
+    die "clean-run: --inject-network is only valid alongside exactly one artifact path"
+  fi
+  usage >&2
+  exit 2
+fi
+
+for tool in realpath sha256sum awk stat wc grep; do
   command -v "$tool" >/dev/null 2>&1 || die "clean-run: required host tool not found on PATH: $tool"
 done
 
@@ -63,8 +100,20 @@ case "$BASE_IMAGE" in
 esac
 image_digest="sha256:${BASE_IMAGE##*@sha256:}"
 [[ "$image_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || die "clean-run: BASE_IMAGE digest is not 64 hex characters: $image_digest"
-short_digest="${image_digest#sha256:}"
-image_tag="heic-appimage-clean:${short_digest:0:12}"
+
+dockerfile="scripts/appimage/clean-box.Dockerfile"
+shim_source="scripts/appimage/tests/inject-connect.c"
+[[ -f "$dockerfile" ]] || die "clean-run: missing $dockerfile"
+[[ -f "$shim_source" ]] || die "clean-run: missing $shim_source"
+image_content_key="$(
+  {
+    printf '%s\n' "$image_digest"
+    cat "$dockerfile"
+    cat "$shim_source"
+  } | sha256sum | awk '{ print $1 }'
+)"
+[[ "$image_content_key" =~ ^[0-9a-f]{64}$ ]] || die "clean-run: could not compute the clean image content key"
+image_tag="heic-appimage-clean:${image_content_key:0:12}"
 
 engine="${HIC_CONTAINER_ENGINE:-}"
 if [[ -n "$engine" ]]; then
@@ -125,6 +174,31 @@ fi
 exec 9>&-
 echo "clean: fusermount3: $fusermount3"
 
+net_entries="$(ls -1 /sys/class/net | sort | tr '\n' ' ')"
+net_entries="${net_entries% }"
+echo "clean: /sys/class/net: $net_entries"
+if [[ "$net_entries" != "lo" ]]; then
+  echo "clean: refusing to certify: expected the sealed network to list only \"lo\", but /sys/class/net lists \"$net_entries\"" >&2
+  exit 40
+fi
+
+probe="reachable"
+if probe_text="$(timeout 5 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443' 2>&1)"; then
+  echo "clean: refusing to certify: the outbound probe to 1.1.1.1:443 succeeded inside the sealed container" >&2
+  exit 41
+else
+  probe="unreachable"
+fi
+probe_detail="${probe_text//$'\n'/ }"
+echo "clean: probe to 1.1.1.1:443 did not connect: ${probe_detail:-<no output>}"
+
+if ! : > /work/writability-probe 2>/dev/null; then
+  echo "clean: the /work mount is not writable by $(id -un)" >&2
+  exit 42
+fi
+rm -f /work/writability-probe
+echo "clean: /work is writable by $(id -un)"
+
 app="$HOME/app.AppImage"
 cp /mnt/artifact "$app"
 chmod 0755 "$app"
@@ -138,8 +212,10 @@ echo "clean: staged artifact and 3 fixtures under $HOME"
 Xvfb :99 -screen 0 1280x900x24 > "$HOME/xvfb.log" 2>&1 &
 xvfb_pid=$!
 app_pid=""
+strace_pid=""
 cleanup_inner() {
   [[ -z "$app_pid" ]] || kill "$app_pid" 2>/dev/null || true
+  [[ -z "$strace_pid" ]] || kill "$strace_pid" 2>/dev/null || true
   kill "$xvfb_pid" 2>/dev/null || true
 }
 trap cleanup_inner EXIT
@@ -154,14 +230,82 @@ for _ in $(seq 1 100); do
   sleep 0.1
 done
 [[ -S /tmp/.X11-unix/X99 ]] || { echo "clean: Xvfb did not create a display socket" >&2; cat "$HOME/xvfb.log" >&2 || true; exit 25; }
+
+display_ready=0
+for _ in $(seq 1 100); do
+  if xdotool getdisplaygeometry >/dev/null 2>&1; then
+    display_ready=1
+    break
+  fi
+  if ! kill -0 "$xvfb_pid" 2>/dev/null; then
+    echo "clean: Xvfb exited before it accepted X connections" >&2
+    cat "$HOME/xvfb.log" >&2 || true
+    exit 25
+  fi
+  sleep 0.1
+done
+[[ "$display_ready" -eq 1 ]] || { echo "clean: Xvfb did not accept X connections on :99" >&2; cat "$HOME/xvfb.log" >&2 || true; exit 25; }
 echo "clean: Xvfb :99 ready"
 
-cd /
-"$app" "$photos" > "$HOME/app.log" 2>&1 &
-app_pid=$!
-echo "clean: launched from / as pid $app_pid with $photos"
+inject_state=no
+launch_wrapper='exec "$@" 2>&1'
+if [[ "${HIC_INJECT_NETWORK:-0}" == "1" ]]; then
+  shim=/usr/local/lib/hic-inject-connect.so
+  if [[ ! -s "$shim" ]]; then
+    echo "clean: refusing to certify: --inject-network was requested but $shim is missing or empty; a missing shim cannot prove a working injection" >&2
+    exit 26
+  fi
+  inject_state=yes
+  launch_wrapper="LD_PRELOAD=$shim exec \"\$@\" 2>&1"
+  echo "clean: injected network control: the app launch carries LD_PRELOAD=$shim"
+fi
 
+cd /
+
+tree_pids() {
+  local parent=$1 child
+  for child in $(pgrep -P "$parent" 2>/dev/null || true); do
+    printf '%s\n' "$child"
+    tree_pids "$child"
+  done
+}
+
+find_app_pid() {
+  local pid exe
+  for pid in $(tree_pids "$strace_pid"); do
+    exe="$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)"
+    if [[ "$exe" == */heic-image-converter ]]; then
+      printf '%s\n' "$pid"
+      return 0
+    fi
+  done
+  return 1
+}
+
+APPIMAGE_EXTRACT_AND_RUN=1 strace -f -qq -e trace=network,execve -o /work/hic-network.trace \
+  bash -c "$launch_wrapper" hic-trace-launch "$app" "$photos" \
+  > "$HOME/app.log" 2> /work/hic-network.stderr &
+strace_pid=$!
 start_ns="$(date +%s%N)"
+while :; do
+  app_pid="$(find_app_pid || true)"
+  [[ -z "$app_pid" ]] || break
+  if ! kill -0 "$strace_pid" 2>/dev/null; then
+    echo "clean: the traced launch exited before the app process started" >&2
+    cat "$HOME/app.log" >&2 || true
+    cat /work/hic-network.stderr >&2 || true
+    exit 30
+  fi
+  if (( ($(date +%s%N) - start_ns) / 1000000 >= 30000 )); then
+    echo "clean: no heic-image-converter process appeared under the trace within 30 s" >&2
+    cat "$HOME/app.log" >&2 || true
+    cat /work/hic-network.stderr >&2 || true
+    exit 30
+  fi
+  sleep 0.25
+done
+launch_strace_pid=$strace_pid
+echo "clean: launched under strace (strace pid $strace_pid, app pid $app_pid) from / with $photos"
 window_id=""
 while :; do
   if ! kill -0 "$app_pid" 2>/dev/null; then
@@ -172,8 +316,8 @@ while :; do
   window_id="$(xdotool search --name 'HEIC Image Converter' 2>/dev/null | head -n 1 || true)"
   [[ -z "$window_id" ]] || break
   now_ns="$(date +%s%N)"
-  if (( (now_ns - start_ns) / 1000000 >= 30000 )); then
-    echo "clean: no window titled \"HEIC Image Converter\" appeared within 30 s" >&2
+  if (( (now_ns - start_ns) / 1000000 >= 60000 )); then
+    echo "clean: no window titled \"HEIC Image Converter\" appeared within 60 s" >&2
     cat "$HOME/app.log" >&2 || true
     exit 31
   fi
@@ -260,8 +404,8 @@ while :; do
     fi
   fi
 
-  if (( (now_ns - conversion_start_ns) / 1000000 >= 60000 )); then
-    echo "clean: the three JPEGs were not all valid within 60 s (valid $valid/${#expected[@]})" >&2
+  if (( (now_ns - conversion_start_ns) / 1000000 >= 120000 )); then
+    echo "clean: the three JPEGs were not all valid within 120 s (valid $valid/${#expected[@]})" >&2
     for name in "${expected[@]}"; do
       file="$photos/$name"
       if [[ -e "$file" ]]; then
@@ -289,17 +433,82 @@ for name in "${expected[@]}"; do
   printf -v "output$outputs" '%s %s bytes ff-d8-ff' "$name" "$(stat -c %s "$file")"
 done
 
-alive=no
-kill -0 "$app_pid" 2>/dev/null && alive=yes
+still_running() {
+  local pid=$1 state
+  kill -0 "$pid" 2>/dev/null || return 1
+  state="$(sed -n 's/^[^)]*) //p' "/proc/$pid/stat" 2>/dev/null | awk '{ print $1 }')"
+  [[ "$state" != "Z" ]]
+}
+
 sources=changed
 if sha256sum --quiet -c "$HOME/source.sha256" >/dev/null 2>&1; then
   sources=unchanged
 fi
 
+alive=no
+if ! still_running "$app_pid"; then
+  echo "clean: the app exited before shutdown (process $app_pid is no longer running, so no SIGTERM was sent)" >&2
+  cat "$HOME/app.log" >&2 || true
+  exit 37
+fi
+alive=yes
+echo "clean: app alive after the output and source checks (pid $app_pid)"
+
+shutdown="already-exited"
+shutdown_s="0.0"
+app_status=0
+strace_stop="exited"
+strace_wait_s="0.0"
+if still_running "$app_pid"; then
+  term_ns="$(date +%s%N)"
+  kill -TERM "$app_pid" 2>/dev/null || true
+  shutdown="sigterm"
+  shutdown_deadline_ns=$(( term_ns + 10000000000 ))
+  while still_running "$app_pid"; do
+    if (( $(date +%s%N) >= shutdown_deadline_ns )); then
+      echo "clean: the app did not exit within 10 s of SIGTERM; sending SIGKILL" >&2
+      kill -KILL "$app_pid" 2>/dev/null || true
+      shutdown="sigkill"
+      break
+    fi
+    sleep 0.1
+  done
+  shutdown_s="$(awk -v ms=$(( ($(date +%s%N) - term_ns) / 1000000 )) 'BEGIN { printf "%.1f", ms / 1000 }')"
+fi
+app_pid=""
+
+wait_strace() {
+  while kill -0 "$strace_pid" 2>/dev/null; do
+    (( $(date +%s%N) < $1 )) || return 1
+    sleep 0.1
+  done
+  return 0
+}
+
+strace_start_ns="$(date +%s%N)"
+if ! wait_strace $(( strace_start_ns + 10000000000 )); then
+  echo "clean: strace was still running 10 s after the app stopped; sending SIGTERM" >&2
+  kill -TERM "$strace_pid" 2>/dev/null || true
+  strace_stop="sigterm"
+  if ! wait_strace $(( $(date +%s%N) + 5000000000 )); then
+    echo "clean: strace did not exit within 5 s of SIGTERM; sending SIGKILL" >&2
+    kill -KILL "$strace_pid" 2>/dev/null || true
+    strace_stop="sigkill"
+    wait_strace $(( $(date +%s%N) + 2000000000 )) || true
+  fi
+fi
+strace_wait_s="$(awk -v ms=$(( ($(date +%s%N) - strace_start_ns) / 1000000 )) 'BEGIN { printf "%.1f", ms / 1000 }')"
+wait "$strace_pid" || app_status=$?
+strace_pid=""
+
 {
   echo "user=$(id -un)"
   echo "uid=$(id -u)"
   echo "fusermount3=$fusermount3"
+  echo "interface=$net_entries"
+  echo "probe=$probe"
+  echo "probe_detail=$probe_detail"
+  echo "inject=$inject_state"
   echo "window_title=$window_title"
   echo "window_id=$window_id"
   echo "window_wait_s=$window_wait_s"
@@ -312,32 +521,47 @@ fi
   echo "output3=$output3"
   echo "sources=$sources"
   echo "alive=$alive"
+  echo "shutdown=$shutdown"
+  echo "shutdown_s=$shutdown_s"
+  echo "strace_stop=$strace_stop"
+  echo "strace_wait_s=$strace_wait_s"
+  echo "strace_pid=$launch_strace_pid"
+  echo "app_status=$app_status"
 } > "$HOME/result.txt"
-echo "clean: converted 3 fixtures to JPEGs in ${conversion_s}s after $sends ctrl+Return send(s)"
+echo "clean: converted 3 fixtures to JPEGs in ${conversion_s}s after $sends ctrl+Return send(s); app shutdown: $shutdown after ${shutdown_s}s; strace: $strace_stop after ${strace_wait_s}s (strace wait status $app_status)"
 CONTAINER
 )"
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/heic-clean.XXXXXX")"
+work_dir="$(mktemp -d "${TMPDIR:-/tmp}/heic-clean-work.XXXXXX")"
+chmod 0777 -- "$work_dir"
+echo "clean-run: work directory: $work_dir (mounted at /work)"
 container_name="heic-clean-$$"
 cleanup() {
   local status=$?
   trap - EXIT
   "$engine" rm -f "$container_name" >/dev/null 2>&1 || true
-  rm -rf -- "$tmp" 2>/dev/null || true
+  rm -rf -- "$tmp" "$work_dir" 2>/dev/null || true
   exit "$status"
 }
 trap cleanup EXIT
 
-echo "==> Clean-box launch as uid 1000"
+echo "==> Clean-box launch as uid 1000 with --network none"
+if (( inject_network )); then
+  echo "==> Injected network control: the app launch carries LD_PRELOAD=/usr/local/lib/hic-inject-connect.so"
+fi
 "$engine" run --name "$container_name" \
+  --network none \
   --user 1000:1000 \
   --device /dev/fuse \
   --cap-add SYS_ADMIN \
   -e HOME=/home/tester \
   -e XDG_RUNTIME_DIR=/run/user/1000 \
   -e DISPLAY=:99 \
+  -e HIC_INJECT_NETWORK="$inject_network" \
   -v "$artifact_abs:/mnt/artifact:ro" \
   -v "$fixtures_dir:/mnt/fixtures:ro" \
+  -v "$work_dir:/work" \
   "$image_tag" bash -c "$run_script"
 
 "$engine" cp "$container_name:/home/tester/result.txt" "$tmp/result.txt" >/dev/null 2>&1 \
@@ -350,6 +574,10 @@ result_value() {
 user="$(result_value user)"
 user_uid="$(result_value uid)"
 fusermount_path="$(result_value fusermount3)"
+interface="$(result_value interface)"
+probe="$(result_value probe)"
+probe_detail="$(result_value probe_detail)"
+inject="$(result_value inject)"
 window_title="$(result_value window_title)"
 window_wait_s="$(result_value window_wait_s)"
 focus_method="$(result_value focus_method)"
@@ -361,11 +589,58 @@ output2="$(result_value output2)"
 output3="$(result_value output3)"
 sources="$(result_value sources)"
 alive="$(result_value alive)"
+shutdown_state="$(result_value shutdown)"
+shutdown_s="$(result_value shutdown_s)"
+strace_stop="$(result_value strace_stop)"
+strace_wait_s="$(result_value strace_wait_s)"
+strace_pid="$(result_value strace_pid)"
+app_status="$(result_value app_status)"
 
 [[ "$user_uid" == "1000" ]] || die "clean-run: expected the app to run as uid 1000, but the result reported uid ${user_uid:-unknown}"
+[[ "$interface" == "lo" ]] || die "clean-run: refusing to certify: the container network was not sealed; /sys/class/net listed \"${interface:-nothing}\""
+[[ "$probe" == "unreachable" ]] || die "clean-run: refusing to certify: the outbound probe to 1.1.1.1:443 succeeded inside the container"
+if (( inject_network )); then
+  [[ "$inject" == "yes" ]] || die "clean-run: --inject-network was requested but the container did not record an injected launch (inject=${inject:-none}); refusing to count this run as the control"
+else
+  [[ "$inject" == "no" ]] || die "clean-run: the container recorded an injected launch (inject=${inject:-none}) without --inject-network; refusing to certify"
+fi
 [[ "$outputs" == "3" ]] || die "clean-run: expected 3 JPEG outputs, but the result reported ${outputs:-none}"
 [[ "$sources" == "unchanged" ]] || die "clean-run: the source fixtures were not byte-identical after conversion"
-[[ "$alive" == "yes" ]] || die "clean-run: the app process was not alive after conversion"
+[[ "$alive" == "yes" ]] || die "clean-run: the app exited before shutdown; liveness after the output and source checks was not asserted"
+[[ -n "$shutdown_state" ]] || die "clean-run: the container did not record how the app exited"
+case "$strace_stop" in
+  exited | sigterm | sigkill) ;;
+  *) die "clean-run: the container reported an unknown strace stop state: ${strace_stop:-none}" ;;
+esac
+
+shutdown_summary="SIGTERM, exited in ${shutdown_s}s"
+case "$shutdown_state" in
+  sigterm) ;;
+  sigkill) shutdown_summary="SIGTERM then SIGKILL after 10 s" ;;
+  already-exited) die "clean-run: the app exited before shutdown; no SIGTERM was sent to a live app" ;;
+  *) die "clean-run: the container reported an unknown shutdown state: $shutdown_state" ;;
+esac
+
+trace_file="$work_dir/hic-network.trace"
+trace_stderr="$work_dir/hic-network.stderr"
+[[ -f "$trace_file" ]] || die "clean-run: the traced run did not write $trace_file"
+
+if [[ -s "$trace_stderr" ]] && grep -q '^strace: ' "$trace_stderr"; then
+  echo "clean-run: strace reported an error, so the trace cannot be trusted:" >&2
+  grep '^strace: ' "$trace_stderr" >&2 || true
+  exit 1
+fi
+
+audit_status=0
+audit_output="$(scripts/appimage/network-audit.sh "$trace_file" 2>&1)" || audit_status=$?
+audit_line="$(printf '%s\n' "$audit_output" | head -n 1)"
+trace_sha="$(sha256sum -- "$trace_file" | awk '{ print $1 }')"
+trace_lines="$(wc -l < "$trace_file" | tr -d ' ')"
+trace_copy=""
+if [[ -n "${HIC_TRACE_COPY-}" ]]; then
+  trace_copy="$(realpath -m -- "$HIC_TRACE_COPY")"
+  cp -- "$trace_file" "$trace_copy" || die "clean-run: could not copy the trace to $trace_copy"
+fi
 
 echo
 echo "==> Clean-box summary"
@@ -377,6 +652,11 @@ echo "base image digest: $image_digest"
 echo "runtime: $runtime_version"
 echo "user: $user (uid $user_uid, non-root)"
 echo "fusermount3: $fusermount_path"
+echo "launch: extract-and-run (APPIMAGE_EXTRACT_AND_RUN=1, FUSE launch not traceable under ptrace)"
+echo "network: none (--network none)"
+echo "interface: $interface"
+echo "probe: $probe"
+echo "probe text: ${probe_detail:-<no output>}"
 echo "window: \"$window_title\""
 echo "window wait: ${window_wait_s}s"
 echo "focus: $focus_method (getwindowfocus matched)"
@@ -387,5 +667,34 @@ echo "  $output1"
 echo "  $output2"
 echo "  $output3"
 echo "sources unchanged"
-echo "alive: yes"
-echo "clean-run: PASS (window \"$window_title\" after ${window_wait_s}s, 3 JPEGs in ${conversion_s}s, sources untouched, app alive as uid $user_uid)"
+echo "alive: $alive (after the output and source checks)"
+echo "shutdown: $shutdown_summary (strace wait status $app_status)"
+echo "strace: $strace_stop after ${strace_wait_s}s (pid $strace_pid)"
+echo "trace: $trace_file"
+echo "trace sha256: $trace_sha"
+echo "trace lines: $trace_lines"
+[[ -z "$trace_copy" ]] || echo "trace copy: $trace_copy"
+echo "$audit_line"
+
+if (( audit_status != 0 )); then
+  if (( inject_network )); then
+    injected_line="$(printf '%s\n' "$audit_output" | grep -m 1 -F 'sin_addr=inet_addr("1.1.1.1")' || true)"
+    if [[ -n "$injected_line" ]]; then
+      echo "trace: $injected_line"
+      echo "injected network control: detected (exit $audit_status)"
+    else
+      printf '%s\n' "$audit_output" | sed -n '2,$p' >&2
+      echo "injected network control: NOT proven — the audit failed without naming the injected connect to 1.1.1.1:443" >&2
+    fi
+  else
+    printf '%s\n' "$audit_output" | sed -n '2,$p' >&2
+  fi
+  exit "$audit_status"
+fi
+
+if (( inject_network )); then
+  echo "injected network control: NOT detected — the audit passed although LD_PRELOAD forced an AF_INET connect to 1.1.1.1:443" >&2
+  exit 1
+fi
+
+echo "clean-run: PASS (network sealed: interface $interface, probe unreachable; window \"$window_title\" after ${window_wait_s}s; 3 JPEGs in ${conversion_s}s; sources untouched; shutdown $shutdown_summary; trace audited)"

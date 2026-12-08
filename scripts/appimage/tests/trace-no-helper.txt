@@ -1,0 +1,15 @@
+ 1240 execve("/tmp/.mount_heicimQ4xT2/usr/bin/heic-image-converter", ["/tmp/.mount_heicimQ4xT2/usr/bin/heic-image-converter"], 0x7ffdd00d2e88 /* 68 vars */) = 0
+ 1240 socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0) = 3
+ 1240 connect(3, {sa_family=AF_UNIX, sun_path="/run/user/1000/bus"}, 110) = 0
+ 1240 getsockname(3, {sa_family=AF_UNIX}, [128 => 2]) = 0
+ 1240 socket(AF_UNIX, SOCK_SEQPACKET|SOCK_CLOEXEC, 0) = 4
+ 1240 connect(4, {sa_family=AF_UNIX, sun_path="/run/user/1000/bus"}, 110) = 0
+ 1240 socket(AF_NETLINK, SOCK_RAW|SOCK_CLOEXEC, NETLINK_ROUTE) = 5
+ 1240 bind(5, {sa_family=AF_NETLINK, nl_pid=0, nl_groups=00000000}, 12) = 0
+ 1240 getsockname(5, {sa_family=AF_NETLINK, nl_pid=5812, nl_groups=00000000}, [12]) = 0
+ 1240 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [6, 7]) = 0
+ 1240 setsockopt(6, SOL_SOCKET, SO_PASSCRED, [1], 4) = 0
+ 1240 sendmsg(6, {msg_name=NULL, msg_namelen=0, msg_iov=[{iov_base="AUTH EXTERNAL 31303030", iov_len=21}], msg_iovlen=1, msg_controllen=0, msg_flags=0}, MSG_NOSIGNAL) = 21
+ 1240 recvmsg(6, {msg_name=NULL, msg_namelen=0, msg_iov=[{iov_base="OK 7f3c2a91b4", iov_len=4096}], msg_iovlen=1, msg_controllen=0, msg_flags=MSG_CMSG_CLOEXEC}, MSG_CMSG_CLOEXEC) = 12
+ 1240 socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0) = 8
+ 1240 connect(8, {sa_family=AF_UNIX, sun_path="/tmp/.mount_heicimQ4xT2/wayland-0"}, 110) = 0

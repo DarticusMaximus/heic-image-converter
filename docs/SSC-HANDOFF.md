@@ -143,7 +143,9 @@ features 02/03 and asserted by the suite.)
 
 ### Sacred (do not break without an explicit product decision)
 
-1. **Fully offline.** No runtime network. No upload path, not even optional.
+1. **Fully offline.** No runtime network — proven on the packaged Linux artifact
+   by the runtime audit (feature 03, `docs/verification/2026-12-08/NETWORK.md`).
+   No upload path, not even optional.
 2. **Originals are never modified or deleted.**
 3. **No silent overwrite.** Collisions rename; the source path is never a
    target.
@@ -182,7 +184,7 @@ the baseline is specified and verified.
 | Metadata policy | — | Settled 2026-11-30 (D8 update): keep the capture date and colour profile, drop GPS and everything else |
 | Settings storage — resolved by D19: human-readable config file under the app config dir | — | Never lost to an identifier change without an intentional migration |
 | Second launch — resolved by D22: the single-instance plugin hands its files to the running window and exits | — | One process; idle launches adopt paths, a launch during a conversion gets the busy notice. The Flatpak DBus name and packaging are stage 04 |
-| Linux packaging — AppImage built, checked, and launched in a stock-desktop container from the pinned 24.04/glibc 2.39 image (D26) | Low | `scripts/ci.sh package` builds from `HEAD` and proves the window and three conversions as uid 1000. Target machines need `fuse3` (`fusermount3` + `/dev/fuse`), the one runtime prerequisite the artifact cannot bundle. Still owed: production CSP rebuild (feature 05), notice assertion (feature 04), network capture (feature 03). A host-built AppImage carries glibc 2.44 and is not distributable |
+| Linux packaging — AppImage built, checked, and launched in a stock-desktop container from the pinned 24.04/glibc 2.39 image (D26) | Low | `scripts/ci.sh package` builds from `HEAD` and proves the window and three conversions as uid 1000. Target machines need `fuse3` (`fusermount3` + `/dev/fuse`), the one runtime prerequisite the artifact cannot bundle. The runtime network audit passes on the packaged artifact: zero IP sockets in a network-less traced run, and an injected connect fails it — `docs/verification/2026-12-08/NETWORK.md`. Still owed: production CSP rebuild (feature 05), notice assertion (feature 04). A host-built AppImage carries glibc 2.44 and is not distributable |
 
 ### Test coverage
 

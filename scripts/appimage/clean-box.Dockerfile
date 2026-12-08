@@ -12,7 +12,16 @@ RUN apt-get update \
         xvfb \
         xdotool \
         fonts-dejavu-core \
+        strace \
+        gcc \
+        libc6-dev \
     && rm -rf /var/lib/apt/lists/*
+
+COPY tests/inject-connect.c /tmp/inject-connect.c
+RUN set -e; \
+    gcc -shared -fPIC -O2 -o /usr/local/lib/hic-inject-connect.so /tmp/inject-connect.c -lc; \
+    rm -f /tmp/inject-connect.c; \
+    test -s /usr/local/lib/hic-inject-connect.so
 
 RUN set -e; \
     userdel --remove ubuntu 2>/dev/null || true; \

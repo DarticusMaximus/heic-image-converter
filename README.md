@@ -142,11 +142,16 @@ The [docs](docs/) folder is the project's review trail:
 All processing is local. The app ships with a Content Security Policy that
 permits its own assets plus the Vite dev origins (`ws://localhost:1420` and
 `http://localhost:1420`) used for hot reload — a recorded defect owned by
-stage 04. No runtime network capture has been performed; the capture and the
-policy tightening are deferred to stage 04. It never copies GPS location or any
-metadata other than the capture date and colour profile: JPEG and PNG output
-keep those two, while HEIC output keeps neither. Original images are never
-modified.
+stage 04. The no-network property is measured on the packaged Linux artifact:
+`scripts/ci.sh package` converts a folder inside a container with the network
+removed and audits the whole process tree's syscall trace, which must show zero
+IP sockets, and requires an injected network call to fail the same audit. The
+static scan in `cargo test --locked` is a tripwire, not the proof, and the run
+speaks for one artifact on Linux. The record and its limits are in
+[docs/verification/2026-12-08/NETWORK.md](docs/verification/2026-12-08/NETWORK.md).
+It never copies GPS location or any metadata other than the capture date and
+colour profile: JPEG and PNG output keep those two, while HEIC output keeps
+neither. Original images are never modified.
 
 ## License
 

@@ -18,7 +18,7 @@
 | `scripts/ci.sh all` | exit code 0, 122.2 s wall clock |
 | Hosted CI | [run 44364382930](https://github.com/DarticusMaximus/heic-image-converter/actions/runs/44364382930) at `469b77d` — Frontend 12 s, Release build 6 m 16 s, Rust 22 m 32 s cold; all three jobs green |
 | Screenshot directory | `docs/verification/2026-11-18/` — seven app-window PNGs: `M2-drag`, `M3-quality-note`, `M4-settings`, `M5-results`, `M7-errors`, `M9-estimate`, `M10-cancel` |
-| Deferred rows | Windows build (stage 05), macOS build (stage 06), `.deb`/`.rpm`/AppImage launch (stage 04), no-network runtime capture (stage 04) |
+| Deferred rows | Windows build (stage 05), macOS build (stage 06), `.deb`/`.rpm`/AppImage launch (stage 04) |
 
 The table above records the 2026-11-18 manual run. The current automated
 frontend suite (2026-12-07, after the stage-03 hardening pass) is **153 tests
@@ -950,7 +950,7 @@ Legend:
 | Windows build | Deferred | stage 05; the workflow exists but no Windows build has been produced or run — the platform claim was corrected in the README during this run |
 | macOS build | Deferred | stage 06; the workflow exists but no macOS build has been produced or run — the platform claim was corrected in the README during this run |
 | `.deb` / `.rpm` / AppImage launched | Deferred | stage 04; bundles have been built but never launched — every manual step in this run used the unbundled release binary |
-| No network at runtime | Deferred | code inspection finds no runtime HTTP client in the application code or its normal dependency graph; `ureq` is only a build-dependency of `heif-rs` (it fetches codec binaries at build time); no runtime capture has been performed — CSP tightening and traffic capture are stage 04 |
+| No network at runtime | Manual/local (recorded) | A full conversion of the packaged AppImage runs with `--network none` and the process tree under `strace -f -qq -e trace=network,execve`; `scripts/appimage/network-audit.sh` requires an app and a WebKit-helper `execve` and records zero IP sockets or connections (`af_inet=0 af_inet6=0`, with non-zero `AF_UNIX`/`AF_NETLINK` counts proving real syscalls). `scripts/appimage/clean-run.sh <artifact> --inject-network` must fail the same audit after converting three fixtures, and `scripts/ci.sh package` requires both outcomes. `src-tauri/src/network_posture.rs` is the per-PR static tripwire, not the proof. Limits: one artifact at one `HEAD` and its traced process tree — not a build-time, Windows/macOS, or different-artifact claim. Record: `docs/verification/2026-12-08/NETWORK.md` |
 
 ## Automated tests
 

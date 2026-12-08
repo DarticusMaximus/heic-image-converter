@@ -279,7 +279,7 @@ scripts/ci.sh frontend   # npm test, then npm run build
 scripts/ci.sh rust       # cargo fmt --check, then cargo test --locked (in src-tauri)
 scripts/ci.sh build      # npm run tauri -- build --no-bundle -- --locked
 scripts/ci.sh offline    # clone HEAD and prove the Rust gate with no route to the network (not part of `all`)
-scripts/ci.sh package    # build the distributable AppImage from HEAD in a pinned 24.04 image, check it, launch it (not part of `all`)
+scripts/ci.sh package    # build the distributable AppImage from HEAD in a pinned 24.04 image, check it, launch it with the network removed, and prove the no-network runtime (not part of `all`)
 scripts/ci.sh all        # trust, then frontend, then rust, then build; stops at the first failure
 ```
 
@@ -322,8 +322,11 @@ The gate inventory, and where each one runs:
   [Offline builds](#offline-builds)).
 - **Package** — `scripts/ci.sh package` builds the distributable AppImage from
   `HEAD` inside the pinned image, checks it, then launches it as uid 1000 in the
-  clean desktop image. It is not part of `all` and has no CI job; see
-  [The distributable AppImage](#the-distributable-appimage).
+  clean desktop image with the network removed, audits the traced process tree,
+  and requires an injected network call to fail the same audit. It is not part
+  of `all` and has no CI job; see
+  [The distributable AppImage](#the-distributable-appimage) and
+  [No-network proof](#no-network-proof).
 
 What the trust gate asserts is deliberately narrow: it owns the committed
 archives' bytes, the extracted libraries and `include/` trees, the bindings
@@ -628,10 +631,10 @@ portal dialog, and a missing prerequisite cancels silently.
 `scripts/ci.sh package` is the only path that produces an AppImage meant to
 leave the machine. It builds from a committed tree inside a pinned Ubuntu 24.04
 container, checks the artifact, then launches it as an unprivileged user in a
-stock-desktop container and converts three fixtures. It is not part of `all`
-and has no GitHub Actions job: it needs a container engine, the network (the
-bundler downloads `linuxdeploy`), and about 12 GiB of scratch space on every
-run.
+stock-desktop container with the network removed and converts three fixtures
+under a syscall trace. It is not part of `all` and has no GitHub Actions job: it
+needs a container engine, the network (the bundler downloads `linuxdeploy`), and
+about 12 GiB of scratch space on every run.
 
 ### The floor: Ubuntu 24.04, glibc 2.39
 
@@ -814,14 +817,165 @@ distributable Linux artifact.
 
 - **Licence notices.** The check does not read `THIRD-PARTY-NOTICES.md`; the
   notice assertion is feature 04 of stage 04.
-- **Network capture.** The clean run proves the window launches and converts; it
-  does not capture the app's network traffic. That is feature 03.
 - **The production CSP.** The artifact is built with the current
   `tauri.conf.json` CSP, which still carries the Vite dev origins. Rebuilding
   under the tightened production CSP is feature 05.
 
+The network proof, owed by feature 03, now ships in the clean run: see
+[No-network proof](#no-network-proof).
+
 Packaging is the whole change: no conversion, UI, settings, metadata, or IPC
 behavior moves with it.
+
+## No-network proof
+
+The packaged app's promise that nothing leaves the machine is measured, not
+asserted: a full conversion runs with the container's network removed and the
+whole process tree under a syscall trace, and the run fails if anything opens or
+connects an IP socket. Feature 03 of stage 04 added the proof; it changed no
+conversion, UI, settings, metadata, or IPC behavior.
+
+```bash
+scripts/ci.sh package                                     # build, check, sealed traced run, audit, injected control, parser selftest
+scripts/appimage/clean-run.sh <artifact>                  # one sealed traced run; prints the audit PASS and the summary
+scripts/appimage/clean-run.sh <artifact> --inject-network # negative control; must fail after three outputs
+scripts/appimage/network-audit.sh --selftest              # parser over seven committed captures
+```
+
+`scripts/ci.sh package` runs all of it in order and stops at the first failure.
+It is local-only: no GitHub Actions job runs it, for the same reason the
+packaging gate has none — it needs a container engine, the network (the bundler
+downloads `linuxdeploy`), and about 12 GiB of scratch space. The runtime audit
+lives inside `package`, so there is no separate network job to forget to run.
+
+### What each layer proves
+
+- **The seal** (`clean-run.sh`). The container is started with `--network none`.
+  Before launch the script prints the `/sys/class/net` entries and refuses to
+  certify unless the list is exactly `lo`; that listing is the load-bearing
+  guarantee. It also runs a five-second probe of `1.1.1.1:443` and refuses to
+  certify if the probe succeeds. The probe's failure is corroboration and its
+  text is printed rather than asserted, because the interface list is what makes
+  the seal binding.
+- **The traced run** (`clean-run.sh`). The artifact and its children run under
+  `strace -f -qq -e trace=network,execve -o <work>/hic-network.trace`. The app
+  still has to convert the three fixtures as uid 1000 and leave the source
+  hashes unchanged, so the trace is of a working app, not an idle one. A
+  `^strace: ` line in the captured stderr fails the run; an attach failure must
+  never look like a clean trace.
+- **The audit** (`network-audit.sh <trace>`). It is a text parse and runs on the
+  host after the container exits; its exit status is the run's verdict. It
+  requires a non-empty trace, an `execve` of the app binary, and an `execve` of
+  a WebKit helper (`WebKitNetworkProcess` or `WebKitWebProcess`) — the positive
+  proof that `-f` followed children, because the AppImage runtime execs the app
+  in its own pid and an app-only check would pass with no child ever traced. It
+  then fails on any IP socket or address record. A pass prints
+  `network audit: PASS (af_inet=0 af_inet6=0 af_unix=<n> af_netlink=<n> execve=<n> webkit_helpers=<n> lines=<n>)`;
+  the non-zero `AF_UNIX`/`AF_NETLINK` counts show the trace recorded real
+  syscalls rather than an empty file. The recorded run shows two WebKit helper
+  `execve` lines.
+- **The injected control** (`clean-run.sh <artifact> --inject-network`). The
+  launch carries `LD_PRELOAD=/usr/local/lib/hic-inject-connect.so`, whose
+  constructor opens an `AF_INET` socket to `1.1.1.1:443`, calls `connect()`,
+  ignores the result, and closes. The three fixtures must still convert — the
+  shim is benign — and then the audit must fail on the injected line. The script
+  exits with the audit's non-zero status and refuses to run when the shim is
+  absent, so a missing file cannot pass for a working injection. Because the
+  container has no route, the injected connect cannot complete: the control also
+  proves that a *failed* connect is recorded, not just a successful one.
+
+The `package` gate requires both outcomes: the normal run must pass, the
+injected run must fail *after* its output assertions, and the parser selftest
+must pass. It prints `network control: the injected call was detected`; a
+zero exit from the injected run fails the gate, and so does an injected run that
+fails without the audit naming the `1.1.1.1:443` connect or before reporting
+three outputs.
+
+### The rule: IP socket records, not substrings
+
+The parser fails a line containing `socket(AF_INET`, `socket(AF_INET6`,
+`sa_family=AF_INET`, or `sa_family=AF_INET6`. That bans every IP socket,
+loopback (`127.0.0.1`, `::1`) included: the single-instance handoff is
+unix-domain, so a loopback record would be a real finding and a carve-out would
+weaken the audit.
+
+The rule is record-based on purpose. On the recorded run (2026-12-08)
+`WebKitNetworkProcess` enumerated routes over `AF_NETLINK`/`NETLINK_ROUTE`, and
+the `recvmsg` route dump names `rtm_family=AF_INET`/`AF_INET6` and
+`inet_addr("127.0.0.1")` for the loopback routes. That is kernel route
+enumeration, not an IP socket — the trace had zero IP socket records. A literal
+"no line contains `AF_INET`" rule fails on that kernel text without detecting
+egress, so the PM amended the rule to ban socket and address records and accept
+netlink payload text. `scripts/appimage/tests/trace-netlink.txt` pins the
+accepted case, `trace-socket.txt` pins an `AF_INET6` socket creation failing on
+its own, and `trace-injected.txt` pins the injected connect.
+
+### The static tripwire and its scope
+
+`src-tauri/src/network_posture.rs` is a test-only module registered under
+`#[cfg(test)]`; `cargo test --locked` therefore runs it in `scripts/ci.sh rust`
+and the hosted `rust` job on every pull request. It fails when the shipped tree
+carries a network primitive:
+
+- **Rust sources** under `src-tauri/src/` (`std::net::`, `tokio::net::`,
+  `TcpStream`, `UdpSocket`, `reqwest`, `ureq`, `hyper::`, and so on);
+- **frontend sources** under `src/` (`fetch(`, `XMLHttpRequest`,
+  `new WebSocket`, `navigator.sendBeacon`, `EventSource(`);
+- the **direct `[dependencies]` table** in `src-tauri/Cargo.toml`; a missing or
+  duplicated header and a `[dependencies.foo]` sub-table are named failures,
+  not skips.
+
+It also pins one vendor fact: `ureq` is a `[build-dependencies]` entry of the
+vendored `heif-rs` and not a normal dependency, so the codec download runs at
+build time and never links into the shipped binary.
+
+The scope is the limit. It does not read `src/index.html`, CSS `url(…)`, or FFI
+calls (`libc::socket`, `getaddrinfo`) inside a dependency. It is a cheap
+regression tripwire for the common case, not certification of the runtime
+claim; the runtime audit is authoritative. D27 records the same scope.
+
+### The extract-and-run tracing accommodation
+
+A setuid `fusermount3` loses its privilege under ptrace — the kernel suppresses
+the privilege transition — so the FUSE mount fails as uid 1000 and the traced
+launch cannot use it. The traced launch sets `APPIMAGE_EXTRACT_AND_RUN=1`: the
+AppImage runtime extracts and runs the same artifact bytes, with `--network
+none`, uid 1000, WebKit's sandbox, and the default seccomp profile unchanged.
+The summary prints the accommodation. It is not permission to disable the
+sandbox or the network block; a trace that cannot follow a sandboxed child fails
+the run.
+
+### Test tooling, not shipped dependencies
+
+`strace`, `gcc`, and `libc6-dev` are in the clean-box image as test tooling
+only: strace produces the trace, and gcc plus libc6-dev compile the injection
+shim. Nothing the app links comes from them, and the app's dependency set is
+unchanged.
+
+### What the proof covers, and what it does not
+
+It covers the traced process tree of the named artifact — the app and its WebKit
+children — executed with no network interface (only `lo`, whose `operstate` is
+`unknown`), converting three fixtures, recording zero IP socket or address
+records.
+
+It does not prove a build-time claim: the vendored `heif-rs` build script uses
+`ureq` to fetch codec archives, and that runs before and outside the traced
+app. It says nothing about Windows or macOS, which stages 05 and 06 own. And it
+does not transfer to a different artifact: a trace names one artifact's bytes
+and one `HEAD`. Re-run `scripts/ci.sh package` for a different build; feature
+05's CSP rebuild records its own evidence because the audit lives inside
+`clean-run.sh`.
+
+### Evidence
+
+`docs/verification/2026-12-08/NETWORK.md` records the run — the certified
+`HEAD`, artifact SHA-256, image digests, container flags and mounts, interface
+list and probe, strace command, trace SHA-256 and line count, address-family and
+helper counts, the app and helper `execve` lines, the clean and injected
+summaries, the parser selftest, and the tracing accommodation.
+`docs/verification/2026-12-08/NETWORK-trace.txt` is the exact trace the audit
+parsed.
 
 ## Cross-platform builds
 

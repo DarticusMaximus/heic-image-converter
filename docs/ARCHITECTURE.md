@@ -890,7 +890,21 @@ Let `out = settings.output_dir`, `root` = dropped folder, `rel` = path under it.
 
 ## Privacy and security posture
 
-- No network calls at runtime. CSP:
+- No network call at runtime, held by two unequal checks. The **runtime audit**
+  is authoritative: a full conversion of the packaged AppImage runs with the
+  container's network removed and the process tree under `strace -f -qq -e
+  trace=network,execve`, and the run fails on any IP socket or address record
+  (`socket(AF_INET`, `socket(AF_INET6`, `sa_family=AF_INET`,
+  `sa_family=AF_INET6`), loopback included. It is local-only
+  (`scripts/ci.sh package`) and speaks for one artifact at one `HEAD`; the
+  record is `docs/verification/2026-12-08/NETWORK.md`. The **static tripwire**
+  (`src-tauri/src/network_posture.rs`, a test-only module that runs in `cargo
+  test --locked`) fails when the Rust sources, the TS sources, or the direct
+  `[dependencies]` table gain a network primitive. It does not read
+  `index.html`, CSS `url(…)`, or FFI calls inside a dependency, so it catches
+  the common regression on every pull request but does not certify the runtime
+  claim; where the two disagree, the audit wins.
+- CSP:
   `default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline';
   script-src 'self'; connect-src 'self' ipc: http://ipc.localhost ws://localhost:1420 http://localhost:1420`
   (the localhost entries exist for Vite HMR in development).

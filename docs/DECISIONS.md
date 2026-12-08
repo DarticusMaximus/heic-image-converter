@@ -905,6 +905,112 @@ default.
 
 ---
 
+## D27 — The no-network claim is proven by a local runtime audit, guarded by a per-PR tripwire
+
+**Context.** The product pitch is that nothing leaves the machine, and stage 04
+has to make that a property of the artifact IT runs rather than a statement in a
+document. Code inspection finds no HTTP client in application code or in the
+normal dependency graph — `ureq` is only a build-dependency of the vendored
+`heif-rs`, where it fetches codec archives at build time — but inspection is not
+measurement. A dependency, a WebView load, or an FFI call could open a socket
+without a token in our sources. Measured on 2026-12-08: `docker run --network
+none ubuntu:24.04` leaves `/sys/class/net` holding only `lo`
+(`operstate=unknown`), an outbound probe to `1.1.1.1:443` fails with `Network is
+unreachable`, and `strace -f -qq -e trace=network,execve` records the
+`socket`/`connect` lines the parser matches. The recorded AppImage run also
+shows `WebKitNetworkProcess` enumerating routes over `AF_NETLINK`/`NETLINK_ROUTE`:
+the `recvmsg` route dump names `rtm_family=AF_INET`/`AF_INET6` and
+`inet_addr("127.0.0.1")` for the loopback routes, while the trace holds zero IP
+socket records.
+
+**Decision.** Two layers, explicitly unequal:
+
+- **Runtime audit — the proof.** `scripts/appimage/clean-run.sh` starts the
+  clean-box container with `--network none`, refuses to certify unless
+  `/sys/class/net` lists exactly `lo`, and probes `1.1.1.1:443`, refusing if the
+  probe succeeds. The interface list, not the probe, is the binding seal; the
+  probe's failure is corroboration. The artifact and its
+  children run under `strace -f -qq -e trace=network,execve -o
+  <work>/hic-network.trace`; after exit, `scripts/appimage/network-audit.sh`
+  requires a non-empty trace, an app `execve`, a WebKit helper `execve`, and
+  zero IP socket or address records, then prints the `PASS` line with
+  `af_inet=0 af_inet6=0` and non-zero `AF_UNIX`/`AF_NETLINK` counts. The audit
+  lives in `scripts/ci.sh package`, which also requires the injected control to
+  fail and runs the parser selftest.
+- **Tightened record-based rule.** A line fails on `socket(AF_INET`,
+  `socket(AF_INET6`, `sa_family=AF_INET`, or `sa_family=AF_INET6` — every IP
+  socket, loopback included. A loopback carve-out is refused because the
+  single-instance handoff is `AF_UNIX`, so a loopback record would be a real
+  finding. `AF_NETLINK` route-dump payload text (`rtm_family=…`,
+  `inet_addr(…)`) is kernel route enumeration, not an IP socket, and is
+  accepted. The amendment was made after the recorded run measured WebKit's
+  route enumeration with zero IP sockets: a literal "no line contains
+  `AF_INET`" rule failed on kernel text without detecting egress.
+  `scripts/appimage/tests/trace-netlink.txt` pins the accepted case;
+  `trace-socket.txt` pins an `AF_INET6` socket failing on its own.
+- **Failed-connect negative control.** `clean-run.sh <artifact>
+  --inject-network` sets `LD_PRELOAD` to a libc-only shim whose constructor
+  opens `AF_INET` to `1.1.1.1:443`, calls `connect()`, ignores the result, and
+  closes. The run must still convert the three fixtures, then the audit must
+  fail on the injected line; the script exits non-zero and refuses when the shim
+  is missing. Under `--network none` the connect cannot complete, so the control
+  proves a failed connect is recorded, not only a successful one.
+  `scripts/ci.sh package` fails if the injected run passes, if the failure is
+  not the audit, if it does not name the `1.1.1.1:443` connect, or if it happens
+  before `outputs: 3`.
+- **Per-PR static tripwire — not the proof.** `src-tauri/src/network_posture.rs`
+  is a `#[cfg(test)]` module that scans the Rust sources under `src-tauri/src/`,
+  the TS/TSX sources under `src/`, the direct `[dependencies]` table of
+  `src-tauri/Cargo.toml`, and the vendored `heif-rs` manifest (where `ureq` must
+  stay under `[build-dependencies]`). It runs in `cargo test --locked` in
+  `scripts/ci.sh rust` and the hosted `rust` job. It does not read
+  `src/index.html`, CSS `url(…)`, or FFI calls (`libc::socket`,
+  `getaddrinfo`) inside a dependency; it cannot certify the runtime claim, and
+  the runtime audit is authoritative.
+- **Extract-and-run tracing accommodation.** A setuid `fusermount3` loses its
+  privilege under ptrace, so the FUSE mount fails as uid 1000 and the traced
+  launch cannot use it. The traced launch sets `APPIMAGE_EXTRACT_AND_RUN=1`,
+  which runs the same artifact bytes from the AppImage runtime with `--network
+  none`, uid 1000, WebKit's sandbox, and the default seccomp profile unchanged.
+  The accommodation is recorded in the summary and the evidence; it is not
+  permission to disable the sandbox or the network block.
+- **No CI job.** The runtime audit is local-only inside `package`, like the
+  packaging gate itself: it needs a container engine, the network to build, and
+  scratch space.
+
+**Consequences.** No runtime, UI, settings, metadata, or IPC behavior changed;
+the only Rust change is a `#[cfg(test)]` module and its `mod` line, and the
+container run adds `--network none` plus a host work directory for the trace,
+with the app still uid 1000 under the same sandbox and seccomp profile.
+`strace`, `gcc`, and `libc6-dev` are
+test tooling in the clean-box image only. The proof covers the traced process
+tree of the artifact and `HEAD` it names: not a build-time claim (the `heif-rs`
+build script's `ureq` runs before and outside the trace), not a Windows or
+macOS claim (stages 05 and 06), and not a claim about a different artifact —
+feature 05's rebuild re-runs the audit and records its own evidence, and a
+trace from another artifact is not evidence for this one. This closes D26's
+owed network capture. `docs/BUILD.md`, `BEHAVIOR.md`, `ARCHITECTURE.md`,
+`README.md`, and `SSC-HANDOFF.md` state the claim and its limits; the record is
+`docs/verification/2026-12-08/NETWORK.md`.
+
+**Alternatives.** Rely on code inspection alone (rejected: inspection cannot
+see a WebView load or an FFI call); put the runtime audit in CI (rejected: it
+needs a container engine, the network to build, and about 12 GiB, and the
+packaging gate is local by design); ban any line containing `AF_INET`
+(rejected: measured WebKit netlink route text fails it without proving egress,
+so the rule bans records instead); carve out loopback (rejected: single-instance
+is `AF_UNIX`, so loopback would be a real finding); trace the FUSE launch
+(impossible on this image: setuid `fusermount3` under ptrace); disable the
+WebKit sandbox to make tracing work (rejected: it would test a configuration
+nobody runs).
+
+**Revisit if.** A WebKit helper or a dependency starts opening real IP sockets
+for an accepted reason, the single-instance handoff moves to an IP socket (it is
+`AF_UNIX` now), the parser's helper liveness check needs a different binary, or
+Windows/macOS delivery takes ownership of its own proof.
+
+---
+
 ## Open questions for the PM
 
 1. ~~Is metadata preservation a feature or a non-goal? (Affects D8 and the
