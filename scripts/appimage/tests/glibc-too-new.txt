@@ -1,0 +1,12 @@
+Version needs section '.gnu.version_r' contains 3 entries:
+ Addr: 0x0000000000005a20  Offset: 0x005a20  Link: 6 (.dynstr)
+  000000: Version: 1  File: libgobject-2.0.so.0  Cnt: 2
+  0x0010:   Name: GLIBC_2.43  Flags: none  Version: 6
+  0x0020:   Name: GLIBC_2.44  Flags: none  Version: 7
+  0x0030: Version: 1  File: libc.so.6  Cnt: 1
+  0x0040:   Name: GLIBC_2.17  Flags: none  Version: 5
+
+Version definition section '.gnu.version_d' contains 2 entries:
+ Addr: 0x0000000000005a80  Offset: 0x005a80  Link: 6 (.dynstr)
+  000000: Rev: 1  Flags: BASE  Index: 1  Cnt: 1  Name: bundled.so
+  0x001c: Rev: 1  Flags: none  Index: 2  Cnt: 1  Name: GLIBC_2.44

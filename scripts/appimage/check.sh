@@ -1,0 +1,262 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+repo_root="$(cd -- "$script_dir/../.." && pwd)"
+
+glibc_ceiling="2.39"
+min_bytes=$((60 * 1000 * 1000))
+max_bytes=$((250 * 1000 * 1000))
+check_tmp=""
+trap '[[ -z "$check_tmp" ]] || rm -rf -- "$check_tmp"' EXIT
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/appimage/check.sh <path-to-AppImage>
+       scripts/appimage/check.sh --selftest
+
+Check a built AppImage against the packaging contract: file type, runtime
+version, desktop entry, icon, bundled program, host library floor, size, and
+filename version.
+
+  --selftest  Exercise the glibc sweep over the committed readelf captures in
+              scripts/appimage/tests/.
+EOF
+}
+
+die() {
+  printf '%s\n' "$*" >&2
+  exit 1
+}
+
+glibc_gt() {
+  awk -v a="${1#GLIBC_}" -v b="${2#GLIBC_}" 'BEGIN {
+    na = split(a, pa, "."); nb = split(b, pb, ".")
+    n = (na > nb ? na : nb)
+    for (i = 1; i <= n; i++) {
+      va = (i <= na ? pa[i] + 0 : 0); vb = (i <= nb ? pb[i] + 0 : 0)
+      if (va > vb) exit 0
+      if (va < vb) exit 1
+    }
+    exit 1
+  }'
+}
+
+glibc_sweep_text() {
+  local source=$1 ceiling=$2 text versions v
+  if [[ "$source" == "-" ]]; then
+    text="$(cat)"
+  else
+    [[ -f "$source" ]] || die "check: missing readelf capture: $source"
+    text="$(cat -- "$source")"
+  fi
+  versions="$(grep -oE 'GLIBC_2\.[0-9]+(\.[0-9]+)?' <<<"$text" | sort -u || true)"
+  local -a too_new=()
+  GLIBC_SWEEP_LARGEST=""
+  GLIBC_SWEEP_TOO_NEW=""
+  while IFS= read -r v; do
+    [[ -n "$v" ]] || continue
+    if glibc_gt "$v" "GLIBC_$ceiling"; then
+      too_new+=("$v")
+    fi
+    if [[ -z "$GLIBC_SWEEP_LARGEST" ]] || glibc_gt "$v" "$GLIBC_SWEEP_LARGEST"; then
+      GLIBC_SWEEP_LARGEST=$v
+    fi
+  done <<<"$versions"
+  GLIBC_SWEEP_TOO_NEW="${too_new[*]:-}"
+  [[ "${#too_new[@]}" -eq 0 ]]
+}
+
+selftest() {
+  local dir="$script_dir/tests"
+  local too_new="$dir/glibc-too-new.txt"
+  local at_ceiling="$dir/glibc-2.39.txt"
+
+  [[ -f "$too_new" ]] || die "selftest: missing capture: $too_new"
+  [[ -f "$at_ceiling" ]] || die "selftest: missing capture: $at_ceiling"
+
+  if glibc_sweep_text "$too_new" "$glibc_ceiling"; then
+    die "selftest: $too_new was accepted against GLIBC_$glibc_ceiling; the capture must be rejected"
+  fi
+  case " $GLIBC_SWEEP_TOO_NEW " in
+    *" GLIBC_2.44 "*) ;;
+    *) die "selftest: GLIBC_2.44 was not reported as rejected; rejected: ${GLIBC_SWEEP_TOO_NEW:-none}" ;;
+  esac
+  echo "selftest: rejected $GLIBC_SWEEP_TOO_NEW against ceiling GLIBC_$glibc_ceiling"
+
+  if ! glibc_sweep_text "$at_ceiling" "$glibc_ceiling"; then
+    die "selftest: $at_ceiling was rejected ($GLIBC_SWEEP_TOO_NEW); it sits at GLIBC_$glibc_ceiling and must pass"
+  fi
+  echo "selftest: accepted $at_ceiling (largest $GLIBC_SWEEP_LARGEST)"
+
+  grep -qE 'GLIBC_2\.4([^0-9]|$)' "$at_ceiling" \
+    || die "selftest: $at_ceiling lacks GLIBC_2.4; numeric ordering is not exercised"
+  if glibc_gt "GLIBC_2.4" "GLIBC_2.39"; then
+    die "selftest: GLIBC_2.4 compared above GLIBC_2.39; comparison is not numeric"
+  fi
+  echo "selftest: numeric order GLIBC_2.4 < GLIBC_2.39"
+  echo "selftest: PASS"
+}
+
+desktop_field() {
+  awk -v key="$2" 'index($0, key "=") == 1 { print substr($0, length(key) + 2); exit }' "$1" | tr -d '\r'
+}
+
+check_glibc_tree() {
+  local root=$1 work=$2
+  local count=0 largest="" f rel vfile
+  vfile="$work/version-info.txt"
+  while IFS= read -r -d '' f; do
+    file -b -- "$f" | grep -q 'ELF' || continue
+    count=$((count + 1))
+    readelf --version-info "$f" > "$vfile" 2>/dev/null || true
+    rel="${f#"$root"/}"
+    if ! glibc_sweep_text "$vfile" "$glibc_ceiling"; then
+      die "check: $rel requires $GLIBC_SWEEP_TOO_NEW; the ceiling is GLIBC_$glibc_ceiling"
+    fi
+    if [[ -n "$GLIBC_SWEEP_LARGEST" ]] && { [[ -z "$largest" ]] || glibc_gt "$GLIBC_SWEEP_LARGEST" "$largest"; }; then
+      largest=$GLIBC_SWEEP_LARGEST
+    fi
+  done < <(find "$root/usr" -type f -print0)
+  if [[ "$count" -eq 0 ]]; then
+    die "check: no ELF files found under $root/usr; the bundle is empty or not extracted"
+  fi
+  echo "check: glibc: $count ELFs inspected, ceiling GLIBC_$glibc_ceiling, largest ${largest:-none}"
+}
+
+check_artifact() {
+  local artifact=$1
+  local base
+  base="$(basename -- "$artifact")"
+
+  [[ -e "$artifact" ]] || die "check: path does not exist: $artifact"
+  [[ ! -L "$artifact" ]] || die "check: path is a symlink, not the artifact itself: $artifact"
+  [[ -f "$artifact" ]] || die "check: path is not a regular file: $artifact"
+  [[ -x "$artifact" ]] || die "check: path is not executable: $artifact"
+  [[ "$base" == *.AppImage ]] || die "check: not an AppImage: $artifact (the name must end .AppImage)"
+
+  local artifact_abs size size_mib file_out needed needed_list
+  artifact_abs="$(realpath -m -- "$artifact")"
+  size="$(stat -c %s -- "$artifact_abs")"
+  size_mib="$(awk -v b="$size" 'BEGIN { printf "%.1f", b / 1048576 }')"
+
+  file_out="$(file -b -- "$artifact_abs")"
+  grep -q 'ELF 64-bit' <<<"$file_out" || die "check: $base is not a 64-bit ELF: $file_out"
+  grep -q 'x86-64' <<<"$file_out" || die "check: $base is not x86-64: $file_out"
+  grep -qi 'pie executable' <<<"$file_out" || die "check: $base is not a PIE executable: $file_out"
+  echo "check: file: $file_out"
+
+  needed="$(readelf -d -- "$artifact_abs" 2>/dev/null | awk -F'[][]' '/\(NEEDED\)/ { print $2 }')" || true
+  if [[ -n "$needed" ]]; then
+    needed_list="$(tr '\n' ' ' <<<"$needed" | sed 's/ *$//')"
+    echo "check: needed: $needed_list"
+    if grep -qx 'libfuse\.so\.2' <<<"$needed"; then
+      die "check: $base links libfuse.so.2; the bundled runtime must not need libfuse2"
+    fi
+  else
+    echo "check: needed: none"
+  fi
+
+  local runtime
+  if ! runtime="$("$artifact_abs" --appimage-version 2>&1)"; then
+    die "check: $base --appimage-version failed: $runtime"
+  fi
+  [[ -n "$runtime" ]] || die "check: $base --appimage-version printed nothing"
+  echo "check: runtime: $runtime"
+
+  if (( size < min_bytes || size > max_bytes )); then
+    die "check: $base is $size bytes ($size_mib MiB); expected between $min_bytes and $max_bytes bytes (60-250 MB)"
+  fi
+  echo "check: size: $size bytes ($size_mib MiB)"
+
+  local version
+  version="$(awk '
+    /^\[package\]$/ { inside = 1; next }
+    /^\[/ { inside = 0 }
+    inside && /^version = / { gsub(/"/, "", $3); print $3; exit }
+  ' "$repo_root/src-tauri/Cargo.toml")"
+  [[ -n "$version" ]] || die "check: cannot read the [package] version from src-tauri/Cargo.toml"
+  [[ "$base" == *"$version"* ]] || die "check: $base does not contain the Cargo.toml package version $version"
+  echo "check: version: $base contains $version"
+
+  local work
+  work="$(mktemp -d "${TMPDIR:-/tmp}/heic-check.XXXXXX")"
+  check_tmp=$work
+
+  if ! ( cd "$work" && "$artifact_abs" --appimage-extract ) >"$work/extract.log" 2>&1; then
+    tail -n 20 "$work/extract.log" >&2 || true
+    die "check: $base --appimage-extract failed"
+  fi
+  local root="$work/squashfs-root"
+  [[ -d "$root" ]] || die "check: $base extraction produced no squashfs-root"
+
+  local -a desktops=()
+  while IFS= read -r -d '' entry; do
+    desktops+=("$entry")
+  done < <(find "$root" -maxdepth 1 -name '*.desktop' -print0)
+  if [[ "${#desktops[@]}" -ne 1 ]]; then
+    die "check: $base extraction has ${#desktops[@]} .desktop entries at the AppDir root; expected exactly 1"
+  fi
+  local desktop="${desktops[0]}"
+  local d_name d_terminal d_categories d_exec d_icon
+  d_name="$(desktop_field "$desktop" Name)"
+  d_terminal="$(desktop_field "$desktop" Terminal)"
+  d_categories="$(desktop_field "$desktop" Categories)"
+  d_exec="$(desktop_field "$desktop" Exec)"
+  d_icon="$(desktop_field "$desktop" Icon)"
+
+  [[ "$d_name" == "HEIC Image Converter" ]] || die "check: desktop Name is \"$d_name\"; expected \"HEIC Image Converter\""
+  [[ "$d_terminal" == "false" ]] || die "check: desktop Terminal is \"$d_terminal\"; expected false"
+  tr ';' '\n' <<<"$d_categories" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -qx 'Utility' \
+    || die "check: desktop Categories \"$d_categories\" does not contain Utility"
+  [[ -n "$d_exec" ]] || die "check: desktop Exec is empty"
+  [[ -n "$d_icon" ]] || die "check: desktop Icon is empty"
+  echo "check: desktop: Name=$d_name Terminal=$d_terminal Categories=$d_categories Exec=$d_exec Icon=$d_icon"
+
+  local exec_prog exec_name
+  read -r exec_prog _ <<<"$d_exec"
+  exec_prog="${exec_prog%\"}"
+  exec_prog="${exec_prog#\"}"
+  exec_name="$(basename -- "$exec_prog")"
+  [[ -f "$root/usr/bin/$exec_name" ]] || die "check: desktop Exec names $exec_prog; $root/usr/bin/$exec_name does not exist"
+
+  [[ -f "$root/usr/bin/heic-image-converter" ]] || die "check: missing $root/usr/bin/heic-image-converter"
+  [[ -x "$root/usr/bin/heic-image-converter" ]] || die "check: not executable: $root/usr/bin/heic-image-converter"
+
+  local icon_found=0 icon
+  while IFS= read -r -d '' icon; do
+    if file -b -- "$icon" | grep -q 'PNG image data'; then
+      icon_found=1
+      break
+    fi
+  done < <(find "$root" -maxdepth 1 \( -name '*.png' -o -name '.DirIcon' \) -print0)
+  if [[ "$icon_found" -eq 0 ]]; then
+    die "check: no PNG icon at the AppDir root under $root"
+  fi
+  echo "check: icon: PNG at AppDir root"
+
+  check_glibc_tree "$root" "$work"
+  echo "check: PASS (artifact: $artifact_abs)"
+}
+
+case "${1-}" in
+  --selftest)
+    [[ "$#" -eq 1 ]] || die "selftest: takes no other arguments"
+    selftest
+    ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  "")
+    usage >&2
+    exit 2
+    ;;
+  -*)
+    die "check: unknown option: $1"
+    ;;
+  *)
+    [[ "$#" -eq 1 ]] || die "check: expected exactly one artifact path"
+    check_artifact "$1"
+    ;;
+esac

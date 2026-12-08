@@ -1,0 +1,9 @@
+Version needs section '.gnu.version_r' contains 5 entries:
+ Addr: 0x0000000000004c30  Offset: 0x004c30  Link: 6 (.dynstr)
+  000000: Version: 1  File: libc.so.6  Cnt: 4
+  0x0010:   Name: GLIBC_2.4  Flags: none  Version: 3
+  0x0020:   Name: GLIBC_2.34  Flags: none  Version: 4
+  0x0030:   Name: GLIBC_2.38  Flags: none  Version: 5
+  0x0040:   Name: GLIBC_2.39  Flags: none  Version: 6
+  0x0050: Version: 1  File: libpthread.so.0  Cnt: 1
+  0x0060:   Name: GLIBC_2.2.5  Flags: none  Version: 2

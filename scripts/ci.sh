@@ -124,13 +124,9 @@ package() {
   fi
   artifact="${found[0]}"
 
-  if [[ -x scripts/appimage/check.sh ]]; then
-    echo "==> AppImage artifact checks"
-    scripts/appimage/check.sh "$artifact"
-  else
-    echo "package gate: artifact: $artifact"
-    echo "package gate: scripts/appimage/check.sh is not present yet; artifact checks run once it exists"
-  fi
+  [[ -x scripts/appimage/check.sh ]] || die "package gate: scripts/appimage/check.sh is missing or not executable; refusing to certify the artifact unchecked"
+  echo "==> AppImage artifact checks"
+  scripts/appimage/check.sh "$artifact"
   echo "package gate: PASS (artifact: $artifact)"
 }
 
