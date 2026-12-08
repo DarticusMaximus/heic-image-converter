@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+repo_root="$(cd -- "$script_dir/../.." && pwd)"
+inventory="$repo_root/THIRD-PARTY-DEPENDENCIES.md"
+work=""
+trap '[[ -z "$work" ]] || rm -rf -- "$work"' EXIT
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/appimage/dependencies.sh --write
+
+Generate THIRD-PARTY-DEPENDENCIES.md, the committed inventory of the Rust
+normal-dependency graph and the npm production tree.
+
+  --write  Regenerate the committed inventory in place.
+EOF
+}
+
+die() {
+  printf '%s\n' "$*" >&2
+  exit 1
+}
+
+write_inventory() {
+  local out=$1 out_tmp
+  local tool
+  for tool in cargo npm node; do
+    command -v "$tool" >/dev/null 2>&1 || die "dependencies: required tool not found on PATH: $tool"
+  done
+
+  work="$(mktemp -d "${TMPDIR:-/tmp}/heic-deps.XXXXXX")"
+  local tree_file metadata_file npm_ls_file
+  tree_file="$work/rust-tree.txt"
+  metadata_file="$work/cargo-metadata.json"
+  npm_ls_file="$work/npm-ls.json"
+
+  if ! ( cd -- "$repo_root/src-tauri" && cargo tree --locked --target x86_64-unknown-linux-gnu -e normal --prefix none ) >"$tree_file"; then
+    die "dependencies: cargo tree failed in src-tauri"
+  fi
+  if ! ( cd -- "$repo_root/src-tauri" && cargo metadata --locked --format-version 1 ) >"$metadata_file"; then
+    die "dependencies: cargo metadata failed in src-tauri"
+  fi
+  if ! ( cd -- "$repo_root" && npm ls --omit=dev --all --json ) >"$npm_ls_file"; then
+    die "dependencies: npm ls failed in the repository root"
+  fi
+
+  out_tmp="$work/THIRD-PARTY-DEPENDENCIES.md"
+  node - "$tree_file" "$metadata_file" "$npm_ls_file" "$repo_root" "$out_tmp" <<'NODE'
+const fs = require('fs');
+const path = require('path');
+
+const [treePath, metadataPath, npmLsPath, repoRoot, outPath] = process.argv.slice(2);
+
+function fail(message) {
+  process.stderr.write('dependencies: ' + message + '\n');
+  process.exit(1);
+}
+
+function cmp(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function isDigits(value) {
+  return /^[0-9]+$/.test(value);
+}
+
+function cmpVersion(a, b) {
+  const pa = a.split('.');
+  const pb = b.split('.');
+  const length = Math.max(pa.length, pb.length);
+  for (let i = 0; i < length; i++) {
+    if (pa[i] === undefined) return -1;
+    if (pb[i] === undefined) return 1;
+    if (isDigits(pa[i]) && isDigits(pb[i])) {
+      const diff = Number(pa[i]) - Number(pb[i]);
+      if (diff !== 0) return diff < 0 ? -1 : 1;
+    } else {
+      const diff = cmp(pa[i], pb[i]);
+      if (diff !== 0) return diff;
+    }
+  }
+  return 0;
+}
+
+function cmpRow(a, b) {
+  return cmp(a.name, b.name) || cmpVersion(a.version, b.version);
+}
+
+function cell(value) {
+  return String(value).trim().replace(/\|/g, '\\|');
+}
+
+const metadata = JSON.parse(fs.readFileSync(metadataPath, 'utf8'));
+const packages = new Map();
+for (const pkg of metadata.packages) {
+  const key = pkg.name + '\u0000' + pkg.version;
+  if (!packages.has(key)) packages.set(key, pkg);
+}
+
+const rootId = metadata.resolve && metadata.resolve.root;
+const rootPackage = rootId ? metadata.packages.find((pkg) => pkg.id === rootId) : null;
+
+const rust = new Map();
+for (const raw of fs.readFileSync(treePath, 'utf8').split('\n')) {
+  const line = raw.trim();
+  if (line === '') continue;
+  const match = /^(\S+) v([^\s(]+)(?:\s+\([^)]*\))*$/.exec(line);
+  if (!match) fail('unexpected cargo tree line: ' + raw);
+  const name = match[1];
+  const version = match[2];
+  if (rootPackage && name === rootPackage.name && version === rootPackage.version) continue;
+
+  const key = name + '\u0000' + version;
+  if (rust.has(key)) continue;
+
+  const pkg = packages.get(key);
+  if (!pkg) fail('Rust component ' + name + ' v' + version + ' is in the cargo tree but not in cargo metadata');
+  const license = typeof pkg.license === 'string' ? pkg.license.trim() : '';
+  if (license === '') fail('no license identifier for Rust component ' + name + ' v' + version);
+  const source = (pkg.repository || pkg.homepage || '').trim()
+    || 'https://crates.io/crates/' + name + '/' + version;
+  rust.set(key, { name, version, license, source });
+}
+
+const ls = JSON.parse(fs.readFileSync(npmLsPath, 'utf8'));
+const npmNames = new Set();
+(function walk(dependencies) {
+  if (!dependencies) return;
+  for (const name of Object.keys(dependencies)) {
+    npmNames.add(name);
+    walk(dependencies[name].dependencies);
+  }
+})(ls.dependencies);
+
+function npmLicense(pkg) {
+  if (typeof pkg.license === 'string' && pkg.license.trim() !== '') return pkg.license.trim();
+  if (pkg.license && typeof pkg.license === 'object'
+      && typeof pkg.license.type === 'string' && pkg.license.type.trim() !== '') {
+    return pkg.license.type.trim();
+  }
+  if (Array.isArray(pkg.licenses)) {
+    const types = pkg.licenses
+      .map((entry) => (typeof entry === 'string' ? entry : entry && entry.type))
+      .filter((entry) => typeof entry === 'string' && entry.trim() !== '');
+    if (types.length > 0) return types.map((entry) => entry.trim()).join(' OR ');
+  }
+  return '';
+}
+
+function npmSource(pkg) {
+  const repository = pkg.repository;
+  if (typeof repository === 'string' && repository.trim() !== '') return repository.trim();
+  if (repository && typeof repository === 'object'
+      && typeof repository.url === 'string' && repository.url.trim() !== '') {
+    return repository.url.trim();
+  }
+  if (typeof pkg.homepage === 'string' && pkg.homepage.trim() !== '') return pkg.homepage.trim();
+  return '';
+}
+
+const npm = [];
+for (const name of Array.from(npmNames).sort(cmp)) {
+  const pkgPath = path.join(repoRoot, 'node_modules', ...name.split('/'), 'package.json');
+  let pkg;
+  try {
+    pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+  } catch (error) {
+    fail('cannot read ' + pkgPath + ' for npm component ' + name);
+  }
+  const license = npmLicense(pkg);
+  if (license === '') fail('no license identifier for npm component ' + name + '@' + pkg.version);
+  const source = npmSource(pkg) || 'https://www.npmjs.com/package/' + name + '/v/' + pkg.version;
+  npm.push({ name, version: pkg.version, license, source });
+}
+
+const rustRows = Array.from(rust.values()).sort(cmpRow);
+npm.sort(cmpRow);
+
+const lines = [];
+lines.push('# Third-party dependencies');
+lines.push('');
+lines.push('This file inventories every third-party component in the Linux build: the');
+lines.push('Rust normal-dependency graph (`cargo tree --locked -e normal`) and the npm');
+lines.push('production tree (`npm ls --omit=dev`). It is an inventory, not a bundle of');
+lines.push('each package\'s licence text. It excludes build-only tools, and it does not');
+lines.push('inventory or reproduce the texts of the GTK/WebKit runtime libraries that');
+lines.push('linuxdeploy bundles into the AppImage; those make up most of the artifact\'s');
+lines.push('size and carry their own licences.');
+lines.push('');
+lines.push('Generated by `scripts/appimage/dependencies.sh --write`. Do not edit by hand.');
+lines.push('');
+lines.push('## Rust (' + rustRows.length + ')');
+lines.push('');
+lines.push('| Component | Version | License | Source |');
+lines.push('| --- | --- | --- | --- |');
+for (const row of rustRows) {
+  lines.push('| ' + cell(row.name) + ' | ' + cell(row.version) + ' | ' + cell(row.license) + ' | ' + cell(row.source) + ' |');
+}
+lines.push('');
+lines.push('## npm (' + npm.length + ')');
+lines.push('');
+lines.push('| Component | Version | License | Source |');
+lines.push('| --- | --- | --- | --- |');
+for (const row of npm) {
+  lines.push('| ' + cell(row.name) + ' | ' + cell(row.version) + ' | ' + cell(row.license) + ' | ' + cell(row.source) + ' |');
+}
+lines.push('');
+
+fs.writeFileSync(outPath, lines.join('\n'));
+process.stdout.write('dependencies: ' + rustRows.length + ' rust + ' + npm.length + ' npm components\n');
+NODE
+
+  chmod 0644 "$out_tmp"
+  mv -f -- "$out_tmp" "$out"
+  printf 'dependencies: wrote %s\n' "$out"
+}
+
+case "${1-}" in
+  --write)
+    [[ "$#" -eq 1 ]] || die "dependencies: --write takes no other arguments"
+    write_inventory "$inventory"
+    ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  "")
+    usage >&2
+    exit 2
+    ;;
+  *)
+    die "dependencies: unknown argument: $1"
+    ;;
+esac
