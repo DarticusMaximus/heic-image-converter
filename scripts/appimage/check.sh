@@ -10,17 +10,35 @@ max_bytes=$((250 * 1000 * 1000))
 check_tmp=""
 trap '[[ -z "$check_tmp" ]] || rm -rf -- "$check_tmp"' EXIT
 
+notice_doc_dir="usr/share/doc/heic-image-converter"
+notice_files=(
+  LICENSE
+  THIRD-PARTY-NOTICES.md
+  THIRD-PARTY-DEPENDENCIES.md
+  licenses/README.md
+  licenses/SHA256SUMS
+  licenses/Apache-2.0.txt
+  licenses/GPL-2.0.txt
+  licenses/LGPL-3.0.txt
+)
+
 usage() {
   cat <<'EOF'
 Usage: scripts/appimage/check.sh <path-to-AppImage>
+       scripts/appimage/check.sh --dir <extracted-root>
        scripts/appimage/check.sh --selftest
 
 Check a built AppImage against the packaging contract: file type, runtime
-version, desktop entry, icon, bundled program, host library floor, size, and
-filename version.
+version, desktop entry, icon, bundled program, host library floor, size,
+filename version, and the bundled licence set.
 
-  --selftest  Exercise the glibc sweep over the committed readelf captures in
-              scripts/appimage/tests/.
+  --dir <root>  Run the desktop-entry and licence assertions against a tree
+                already extracted with --appimage-extract (the directory that
+                holds usr/share/doc/heic-image-converter, usually
+                squashfs-root). No extraction and no artifact identity checks.
+  --selftest    Exercise the glibc sweep over the committed readelf captures in
+                scripts/appimage/tests/, and the licence checks against the
+                committed HEAD documents and four mutations.
 EOF
 }
 
@@ -95,11 +113,171 @@ selftest() {
     die "selftest: GLIBC_2.4 compared above GLIBC_2.39; comparison is not numeric"
   fi
   echo "selftest: numeric order GLIBC_2.4 < GLIBC_2.39"
+  selftest_notices
   echo "selftest: PASS"
 }
 
 desktop_field() {
   awk -v key="$2" 'index($0, key "=") == 1 { print substr($0, length(key) + 2); exit }' "$1" | tr -d '\r'
+}
+
+inventory_heading_count() {
+  awk -v want="$2" '
+    index($0, "## " want " (") == 1 {
+      s = $0
+      sub(/^## [^(]*\(/, "", s)
+      sub(/\).*/, "", s)
+      print s
+      exit
+    }' "$1"
+}
+
+inventory_row_count() {
+  awk -v want="$2" '
+    /^## / { in_section = (index($0, "## " want " (") == 1) }
+    in_section && /^\| / {
+      n = split($0, f, "|")
+      comp = f[2]
+      gsub(/^[ \t]+|[ \t]+$/, "", comp)
+      if (comp == "Component" || comp ~ /^-+$/) next
+      count++
+    }
+    END { print count + 0 }' "$1"
+}
+
+inventory_license() {
+  awk -v want="$2" '
+    /^\| / {
+      n = split($0, f, "|")
+      if (n < 5) next
+      comp = f[2]
+      gsub(/^[ \t]+|[ \t]+$/, "", comp)
+      if (comp != want) next
+      lic = f[4]
+      gsub(/^[ \t]+|[ \t]+$/, "", lic)
+      print lic
+      exit
+    }' "$1"
+}
+
+check_notices() {
+  local root=$1
+  local docdir="$root/$notice_doc_dir"
+  local rel pkg committed actual
+
+  command -v git >/dev/null 2>&1 \
+    || die "check: notices: git is required to compare the packaged files against HEAD"
+
+  for rel in "${notice_files[@]}"; do
+    pkg="$docdir/$rel"
+    [[ -e "$pkg" ]] || die "check: notices: missing $rel at $notice_doc_dir/$rel"
+    [[ ! -L "$pkg" ]] || die "check: notices: $rel is a symlink; the artifact must carry a regular file"
+    [[ -f "$pkg" ]] || die "check: notices: $rel is not a regular file"
+    [[ -s "$pkg" ]] || die "check: notices: $rel is empty"
+    if ! committed="$(git -C "$repo_root" show "HEAD:$rel" | sha256sum | awk '{ print $1 }')"; then
+      die "check: notices: $rel is not committed at HEAD; the artifact claim must tie to committed bytes"
+    fi
+    actual="$(sha256sum -- "$pkg" | awk '{ print $1 }')"
+    [[ "$actual" == "$committed" ]] || die "check: notices: $rel is $actual; HEAD has $committed"
+  done
+
+  local sums_out bad
+  if ! sums_out="$( cd "$docdir" && sha256sum -c licenses/SHA256SUMS 2>&1 )"; then
+    printf '%s\n' "$sums_out" >&2
+    bad="$(awk -F': ' '/: FAILED$/ { print $1; exit }' <<<"$sums_out")"
+    die "check: notices: packaged licenses/SHA256SUMS does not verify${bad:+ ($bad)}"
+  fi
+
+  local license="$docdir/LICENSE"
+  grep -qF 'GNU GENERAL PUBLIC LICENSE' "$license" \
+    || die "check: notices: LICENSE does not contain \"GNU GENERAL PUBLIC LICENSE\""
+  grep -qF 'Version 3' "$license" \
+    || die "check: notices: LICENSE does not contain \"Version 3\""
+
+  local notices="$docdir/THIRD-PARTY-NOTICES.md" name
+  for name in libheif libde265 x265 heif-rs; do
+    grep -qF -- "$name" "$notices" \
+      || die "check: notices: THIRD-PARTY-NOTICES.md does not name \"$name\""
+  done
+
+  local inv="$docdir/THIRD-PARTY-DEPENDENCIES.md"
+  local first rust rust_rows npm npm_rows comp lic
+  first="$(head -n 1 -- "$inv")"
+  [[ "$first" == "# Third-party dependencies" ]] \
+    || die "check: notices: THIRD-PARTY-DEPENDENCIES.md starts with \"$first\", not \"# Third-party dependencies\""
+  rust="$(inventory_heading_count "$inv" Rust)"
+  npm="$(inventory_heading_count "$inv" npm)"
+  [[ "$rust" =~ ^[0-9]+$ ]] \
+    || die "check: notices: THIRD-PARTY-DEPENDENCIES.md has no \"## Rust (N)\" heading (read \"$rust\")"
+  [[ "$npm" =~ ^[0-9]+$ ]] \
+    || die "check: notices: THIRD-PARTY-DEPENDENCIES.md has no \"## npm (M)\" heading (read \"$npm\")"
+  rust_rows="$(inventory_row_count "$inv" Rust)"
+  npm_rows="$(inventory_row_count "$inv" npm)"
+  [[ "$rust_rows" -eq "$rust" ]] \
+    || die "check: notices: THIRD-PARTY-DEPENDENCIES.md claims $rust rust rows but lists $rust_rows"
+  [[ "$npm_rows" -eq "$npm" ]] \
+    || die "check: notices: THIRD-PARTY-DEPENDENCIES.md claims $npm npm rows but lists $npm_rows"
+  for comp in tauri image rayon heif-rs react; do
+    lic="$(inventory_license "$inv" "$comp")"
+    [[ -n "$lic" ]] || die "check: notices: THIRD-PARTY-DEPENDENCIES.md has no row for \"$comp\""
+    [[ "${lic,,}" != "unknown" ]] \
+      || die "check: notices: THIRD-PARTY-DEPENDENCIES.md license for \"$comp\" is \"$lic\""
+  done
+
+  echo "check: notices: $notice_doc_dir has ${#notice_files[@]} files; sha256sum -c licenses/SHA256SUMS passed"
+  echo "licences: ${#notice_files[@]} files, $rust rust + $npm npm"
+}
+
+check_desktop() {
+  local root=$1
+  local label
+  label="$(basename -- "$root")"
+
+  local -a desktops=()
+  local entry
+  while IFS= read -r -d '' entry; do
+    desktops+=("$entry")
+  done < <(find "$root" -maxdepth 1 -name '*.desktop' -print0)
+  if [[ "${#desktops[@]}" -ne 1 ]]; then
+    die "check: $label extraction has ${#desktops[@]} .desktop entries at the AppDir root; expected exactly 1"
+  fi
+  local desktop="${desktops[0]}"
+  local d_name d_terminal d_categories d_exec d_icon
+  d_name="$(desktop_field "$desktop" Name)"
+  d_terminal="$(desktop_field "$desktop" Terminal)"
+  d_categories="$(desktop_field "$desktop" Categories)"
+  d_exec="$(desktop_field "$desktop" Exec)"
+  d_icon="$(desktop_field "$desktop" Icon)"
+
+  [[ "$d_name" == "HEIC Image Converter" ]] || die "check: desktop Name is \"$d_name\"; expected \"HEIC Image Converter\""
+  [[ "$d_terminal" == "false" ]] || die "check: desktop Terminal is \"$d_terminal\"; expected false"
+  tr ';' '\n' <<<"$d_categories" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -qx 'Utility' \
+    || die "check: desktop Categories \"$d_categories\" does not contain Utility"
+  [[ -n "$d_exec" ]] || die "check: desktop Exec is empty"
+  [[ -n "$d_icon" ]] || die "check: desktop Icon is empty"
+  echo "check: desktop: Name=$d_name Terminal=$d_terminal Categories=$d_categories Exec=$d_exec Icon=$d_icon"
+
+  local exec_prog exec_name
+  read -r exec_prog _ <<<"$d_exec"
+  exec_prog="${exec_prog%\"}"
+  exec_prog="${exec_prog#\"}"
+  exec_name="$(basename -- "$exec_prog")"
+  [[ -f "$root/usr/bin/$exec_name" ]] || die "check: desktop Exec names $exec_prog; $root/usr/bin/$exec_name does not exist"
+
+  [[ -f "$root/usr/bin/heic-image-converter" ]] || die "check: missing $root/usr/bin/heic-image-converter"
+  [[ -x "$root/usr/bin/heic-image-converter" ]] || die "check: not executable: $root/usr/bin/heic-image-converter"
+
+  local icon_found=0 icon
+  while IFS= read -r -d '' icon; do
+    if file -b -- "$icon" | grep -q 'PNG image data'; then
+      icon_found=1
+      break
+    fi
+  done < <(find "$root" -maxdepth 1 \( -name '*.png' -o -name '.DirIcon' \) -print0)
+  if [[ "$icon_found" -eq 0 ]]; then
+    die "check: no PNG icon at the AppDir root under $root"
+  fi
+  echo "check: icon: PNG at AppDir root"
 }
 
 check_glibc_tree() {
@@ -216,57 +394,96 @@ check_artifact() {
   local root="$work/squashfs-root"
   [[ -d "$root" ]] || die "check: $base extraction produced no squashfs-root"
 
-  local -a desktops=()
-  while IFS= read -r -d '' entry; do
-    desktops+=("$entry")
-  done < <(find "$root" -maxdepth 1 -name '*.desktop' -print0)
-  if [[ "${#desktops[@]}" -ne 1 ]]; then
-    die "check: $base extraction has ${#desktops[@]} .desktop entries at the AppDir root; expected exactly 1"
-  fi
-  local desktop="${desktops[0]}"
-  local d_name d_terminal d_categories d_exec d_icon
-  d_name="$(desktop_field "$desktop" Name)"
-  d_terminal="$(desktop_field "$desktop" Terminal)"
-  d_categories="$(desktop_field "$desktop" Categories)"
-  d_exec="$(desktop_field "$desktop" Exec)"
-  d_icon="$(desktop_field "$desktop" Icon)"
-
-  [[ "$d_name" == "HEIC Image Converter" ]] || die "check: desktop Name is \"$d_name\"; expected \"HEIC Image Converter\""
-  [[ "$d_terminal" == "false" ]] || die "check: desktop Terminal is \"$d_terminal\"; expected false"
-  tr ';' '\n' <<<"$d_categories" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -qx 'Utility' \
-    || die "check: desktop Categories \"$d_categories\" does not contain Utility"
-  [[ -n "$d_exec" ]] || die "check: desktop Exec is empty"
-  [[ -n "$d_icon" ]] || die "check: desktop Icon is empty"
-  echo "check: desktop: Name=$d_name Terminal=$d_terminal Categories=$d_categories Exec=$d_exec Icon=$d_icon"
-
-  local exec_prog exec_name
-  read -r exec_prog _ <<<"$d_exec"
-  exec_prog="${exec_prog%\"}"
-  exec_prog="${exec_prog#\"}"
-  exec_name="$(basename -- "$exec_prog")"
-  [[ -f "$root/usr/bin/$exec_name" ]] || die "check: desktop Exec names $exec_prog; $root/usr/bin/$exec_name does not exist"
-
-  [[ -f "$root/usr/bin/heic-image-converter" ]] || die "check: missing $root/usr/bin/heic-image-converter"
-  [[ -x "$root/usr/bin/heic-image-converter" ]] || die "check: not executable: $root/usr/bin/heic-image-converter"
-
-  local icon_found=0 icon
-  while IFS= read -r -d '' icon; do
-    if file -b -- "$icon" | grep -q 'PNG image data'; then
-      icon_found=1
-      break
-    fi
-  done < <(find "$root" -maxdepth 1 \( -name '*.png' -o -name '.DirIcon' \) -print0)
-  if [[ "$icon_found" -eq 0 ]]; then
-    die "check: no PNG icon at the AppDir root under $root"
-  fi
-  echo "check: icon: PNG at AppDir root"
+  check_desktop "$root"
+  check_notices "$root"
 
   check_glibc_tree "$root" "$work"
   echo "check: PASS (artifact: $artifact_abs)"
 }
 
+check_extracted() {
+  local root=$1
+  [[ -e "$root" ]] || die "check: --dir path does not exist: $root"
+  [[ -d "$root" ]] || die "check: --dir path is not a directory: $root"
+  root="$(cd -- "$root" && pwd)"
+  [[ -d "$root/$notice_doc_dir" ]] \
+    || die "check: --dir tree has no $notice_doc_dir; point it at an extracted AppDir"
+
+  check_desktop "$root"
+  check_notices "$root"
+  echo "check: PASS (--dir: $root)"
+}
+
+notice_selftest_stage() {
+  local docdir=$1 rel
+  for rel in "${notice_files[@]}"; do
+    mkdir -p -- "$docdir/$(dirname -- "$rel")"
+    git -C "$repo_root" show "HEAD:$rel" > "$docdir/$rel" \
+      || die "selftest: cannot stage HEAD:$rel"
+  done
+}
+
+notice_selftest_expect_failure() {
+  local root=$1 label=$2 expected=$3
+  local out status=0
+  out="$(check_notices "$root" 2>&1)" || status=$?
+  if [[ "$status" -eq 0 ]]; then
+    die "selftest: $label mutation was accepted; it must fail"
+  fi
+  case "$out" in
+    *"$expected"*) ;;
+    *) die "selftest: $label mutation failed without naming $expected: $out" ;;
+  esac
+  echo "selftest: notices: rejected $label, naming $expected"
+}
+
+selftest_notices() {
+  command -v git >/dev/null 2>&1 || die "selftest: git is required to stage HEAD:<path>"
+
+  local work docdir out status=0
+  local prev_tmp="$check_tmp"
+  work="$(mktemp -d "${TMPDIR:-/tmp}/heic-notices.XXXXXX")"
+  check_tmp="$work"
+  docdir="$work/$notice_doc_dir"
+
+  notice_selftest_stage "$docdir"
+  out="$(check_notices "$work" 2>&1)" || status=$?
+  if [[ "$status" -ne 0 ]]; then
+    printf '%s\n' "$out" >&2
+    die "selftest: the staged HEAD notice set was rejected"
+  fi
+  grep -qx "licences: ${#notice_files[@]} files, [0-9]* rust + [0-9]* npm" <<<"$out" \
+    || die "selftest: the staged notice check did not print the licences line: $out"
+  echo "selftest: notices: accepted the staged HEAD set of ${#notice_files[@]} files"
+
+  rm -f -- "$docdir/THIRD-PARTY-NOTICES.md"
+  notice_selftest_expect_failure "$work" "removed THIRD-PARTY-NOTICES.md" "THIRD-PARTY-NOTICES.md"
+  notice_selftest_stage "$docdir"
+
+  printf 'x' >> "$docdir/LICENSE"
+  notice_selftest_expect_failure "$work" "altered LICENSE" "LICENSE"
+  notice_selftest_stage "$docdir"
+
+  : > "$docdir/THIRD-PARTY-DEPENDENCIES.md"
+  notice_selftest_expect_failure "$work" "truncated THIRD-PARTY-DEPENDENCIES.md" "THIRD-PARTY-DEPENDENCIES.md"
+  notice_selftest_stage "$docdir"
+
+  rm -f -- "$docdir/licenses/Apache-2.0.txt"
+  ln -s -- ../LICENSE "$docdir/licenses/Apache-2.0.txt"
+  notice_selftest_expect_failure "$work" "symlinked licenses/Apache-2.0.txt" "licenses/Apache-2.0.txt"
+  notice_selftest_stage "$docdir"
+
+  rm -rf -- "$work"
+  check_tmp="$prev_tmp"
+  echo "selftest: notices: all 4 mutations rejected"
+}
+
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   case "${1-}" in
+    --dir)
+      [[ "$#" -eq 2 ]] || die "check: --dir takes exactly one extracted-root path"
+      check_extracted "$2"
+      ;;
     --selftest)
       [[ "$#" -eq 1 ]] || die "selftest: takes no other arguments"
       selftest
