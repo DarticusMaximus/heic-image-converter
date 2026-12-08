@@ -1029,8 +1029,8 @@ below) makes the promise unverifiable from the artifact.
 - **The set and its destination.** `bundle.linux.appimage.files` in
   `src-tauri/tauri.conf.json` maps eight files to
   `/usr/share/doc/heic-image-converter/`: `LICENSE`, `THIRD-PARTY-NOTICES.md`,
-  `THIRD-PARTY-DEPENDENCIES.md`, and
-  `licenses/{README.md,SHA256SUMS,Apache-2.0,GPL-2.0,LGPL-3.0}.txt`. Sources are
+  `THIRD-PARTY-DEPENDENCIES.md`, `licenses/README.md`, `licenses/SHA256SUMS`,
+  and `licenses/{Apache-2.0,GPL-2.0,LGPL-3.0}.txt`. Sources are
   `../` paths because the CLI runs from `src-tauri/`, and every destination is
   under `/usr/` because the bundler copies only the `usr/` tree of its staging
   directory and silently drops anything else. `bundle.targets` stays `"all"`;
