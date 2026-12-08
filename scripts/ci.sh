@@ -16,6 +16,11 @@ Subcommands:
             and needs about 8 GiB free; point it at a disk-backed path when the default is a small
             tmpfs. Refuses to run when HEIF_BINARIES_DIR or CARGO_TARGET_DIR is set, because either
             one changes which codec bytes and which build tree a PASS would describe
+  package   Build the distributable AppImage from HEAD inside the pinned image, then check it.
+            Not part of `all`. Needs a container engine (HIC_CONTAINER_ENGINE, default docker,
+            else podman) and git, tar, sha256sum, file, readelf. CI_PACKAGE_DIR picks the workspace
+            and needs about 12 GiB free; it must be outside the repository. Refuses a dirty tree:
+            the artifact is built from HEAD only
   all       Run trust, then frontend, then rust, then build; stop at the first failure
 
 Options:
@@ -104,6 +109,29 @@ rust() {
 build() {
   echo "==> Tauri release build (no bundle)"
   npm run tauri -- build --no-bundle -- --locked
+}
+
+package() {
+  echo "==> AppImage package gate"
+  scripts/appimage/build.sh
+
+  local artifact
+  shopt -s nullglob
+  local -a found=(src-tauri/target/appimage/*.AppImage)
+  shopt -u nullglob
+  if [[ "${#found[@]}" -ne 1 ]]; then
+    die "package gate: expected exactly one AppImage in src-tauri/target/appimage; found ${#found[@]}"
+  fi
+  artifact="${found[0]}"
+
+  if [[ -x scripts/appimage/check.sh ]]; then
+    echo "==> AppImage artifact checks"
+    scripts/appimage/check.sh "$artifact"
+  else
+    echo "package gate: artifact: $artifact"
+    echo "package gate: scripts/appimage/check.sh is not present yet; artifact checks run once it exists"
+  fi
+  echo "package gate: PASS (artifact: $artifact)"
 }
 
 # State for the offline gate's EXIT trap. Both live at script scope because a trap
@@ -295,6 +323,9 @@ case "${1-}" in
     ;;
   build)
     build
+    ;;
+  package)
+    package
     ;;
   offline)
     offline
