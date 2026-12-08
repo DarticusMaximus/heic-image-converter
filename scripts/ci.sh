@@ -16,16 +16,19 @@ Subcommands:
             and needs about 8 GiB free; point it at a disk-backed path when the default is a small
             tmpfs. Refuses to run when HEIF_BINARIES_DIR or CARGO_TARGET_DIR is set, because either
             one changes which codec bytes and which build tree a PASS would describe
-  package   Build the distributable AppImage from HEAD inside the pinned image, check it,
-            then prove the runtime: launch it as uid 1000 in the clean desktop image with
-            the network removed and wait for its window, require the host audit of the
-            strace capture to PASS with zero IP sockets, require the parser selftest to
-            pass, and require the injected network control (a shim forced into the app with
-            LD_PRELOAD that opens an AF_INET connect) to make the audit FAIL after a
-            successful conversion. Not part of `all`. Local-only. Needs a container engine
-            (HIC_CONTAINER_ENGINE, default docker, else podman) and git, tar, sha256sum, file,
-            readelf. CI_PACKAGE_DIR picks the workspace and needs about 12 GiB free; it must be
-            outside the repository. Refuses a dirty tree: the artifact is built from HEAD only
+  package   Build the distributable AppImage from HEAD inside the pinned image, refusing to
+            bundle when the committed dependency inventory is stale (the drift check runs
+            after npm ci and before tauri build), check it, then prove the runtime: launch it
+            as uid 1000 in the clean desktop image with the network removed and wait for its
+            window, require the host audit of the strace capture to PASS with zero IP sockets,
+            require the parser selftest to pass, and require the injected network control (a
+            shim forced into the app with LD_PRELOAD that opens an AF_INET connect) to make
+            the audit FAIL after a successful conversion. The artifact carries the licence set
+            and the dependency inventory under /usr/share/doc/heic-image-converter/. Not part
+            of `all`. Local-only. Needs a container engine (HIC_CONTAINER_ENGINE, default
+            docker, else podman) and git, tar, sha256sum, file, readelf. CI_PACKAGE_DIR picks
+            the workspace and needs about 12 GiB free; it must be outside the repository.
+            Refuses a dirty tree: the artifact is built from HEAD only
   all       Run trust, then frontend, then rust, then build; stop at the first failure
 
 Options:

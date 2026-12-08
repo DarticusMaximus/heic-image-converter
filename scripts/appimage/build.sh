@@ -180,6 +180,8 @@ cd /src
 
 echo "==> npm ci"
 npm ci
+echo "==> dependency inventory drift check"
+scripts/appimage/dependencies.sh --check
 echo "==> tauri build (appimage bundle)"
 npm run tauri -- build --bundles appimage -- --locked
 
