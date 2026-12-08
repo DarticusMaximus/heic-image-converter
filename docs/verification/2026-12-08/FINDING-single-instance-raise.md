@@ -128,3 +128,13 @@ activation token and re-runs M12 on the rebuilt binary. The urgency-hint
 fallback was declined. Decision: `.ssc/Plan.md` (2026-12-08 row). The living
 docs were corrected at stage-03 finalize so they no longer claim the raise
 works.
+
+## Follow-up (2026-12-08, later the same day)
+
+Stage 04 feature 2 was dropped before it was specced. The PM accepted the
+Linux/Wayland raise as best-effort: Linux's only user is the builder, the token
+forward needs a patched `tauri-plugin-single-instance` crate, and the raise is
+proven on the Windows and macOS stages where the real users are. The certified
+handoff half is unchanged and stays in stage 04's acceptance criteria. This
+finding stays open for the Windows/macOS raise work. Decision:
+`.ssc/Plan.md` (2026-12-08 row, "Drop stage 04 feature 2").

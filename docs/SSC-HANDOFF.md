@@ -361,7 +361,8 @@ Do not ask all five in one turn; pick the two that block planning.
 - A second launch is handed to the running window by the single-instance
   plugin (D22); it never starts a second process and its files are adopted. The
   window raise is denied by the Wayland compositor (7 of 8 measured launches on
-  2026-12-08) and is stage 04 feature 2. The Flatpak DBus name
+  2026-12-08) and is accepted as best-effort; the raise moves to the Windows and
+  macOS stages where the real users are. The Flatpak DBus name
   `io.darticus.heicconverter.SingleInstance` and the portal runtime prerequisite
   are stage 04 packaging work.
 - The AppImage is ~105 MB; packaging has not been optimized.
