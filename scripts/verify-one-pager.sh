@@ -209,15 +209,17 @@ SHELL_BLOCK_COUNT=0
 
 check_shell_blocks() {
   local file=$1 label=$2
-  local tmp start block count=0 detail
+  local tmp start block count=0 detail parse_status
 
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/verify-one-pager.XXXXXX")"
 
   while IFS=$'\t' read -r start block; do
     [[ -z "$start" ]] && continue
     count=$((count + 1))
-    if ! bash -n "$block" >/dev/null 2>&1; then
-      detail="$(bash -n "$block" 2>&1 | head -n 1)"
+    parse_status=0
+    detail="$(bash -n "$block" 2>&1)" || parse_status=$?
+    if (( parse_status != 0 )); then
+      detail="$(awk 'NF { print; exit }' <<<"$detail")"
       rm -rf -- "$tmp"
       fail "shell block" "$label has a fenced sh block starting at line $start that bash -n cannot parse${detail:+: $detail}"
     fi
@@ -240,6 +242,7 @@ check_shell_blocks() {
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", lang)
       if (lang == "sh") {
         blockpath = outdir "/block-" NR ".sh"
+        printf "" > blockpath
       }
       next
     }
