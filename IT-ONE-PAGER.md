@@ -9,8 +9,7 @@ position, and how to run and check it. The version is the one in the file name.
 HEIC Image Converter converts HEIC and HEIF photos to JPEG, PNG, or HEIC. It is a
 desktop app: every conversion runs on the machine it is started on, with no
 server, no upload, and no account. This department's IT staff asked for it to
-batch-convert folders on behalf of colleagues. This build is Linux x86-64 and it
-is an alpha.
+batch-convert folders for colleagues. This build is Linux x86-64 and an alpha.
 
 Contact: Darticus, product manager for this build.
 
@@ -19,16 +18,16 @@ Contact: Darticus, product manager for this build.
 It reads HEIC, HEIF, JPEG, PNG, WebP, TIFF, BMP, and GIF files and writes PNG,
 JPEG, or HEIC. A dropped folder is walked recursively and its structure is
 mirrored in the output. Four plain-language presets set the quality — Smallest,
-Balanced, High, and Maximum; PNG is lossless, so the preset does not apply to it.
-Resize is optional and only ever caps the longest edge. Overwrite is off by
-default: an existing name becomes `name (1).ext`, and no file is silently
-replaced.
+Balanced, High, and Maximum; PNG is lossless, so the preset does not apply.
+Resize is optional and only caps the longest edge. Overwrite is off by default:
+an existing name becomes `name (1).ext`, and no file is silently replaced.
 
 ## What it writes and where
 
-By default outputs go next to the originals, mirroring the dropped folder
-structure; or into a folder you choose. Originals are not modified, moved, or
-deleted. Settings live in
+In the settings rail the output-location control reads "Next to the originals".
+Leave it, or click it to choose a folder. Outputs go next to the originals by
+default, mirroring the dropped folder structure. Originals are not modified,
+moved, or deleted. Settings live in
 `${XDG_CONFIG_HOME:-~/.config}/io.darticus.heicconverter/settings.json` as
 pretty-printed JSON with five keys (`format`, `quality`, `maxDimension`,
 `outputDir`, `overwrite`); you can inspect, edit, or delete it, and a missing or
@@ -42,6 +41,11 @@ images. It also writes its embedded window's data under
 `~/.local/share/io.darticus.heicconverter`; it contains cache salts, an empty
 security-policy database, and no page data, not your images.
 
+The file chooser, not the conversion, also writes
+`~/.local/share/recently-used.xbel` (an XML list of paths opened, no image data)
+and creates an empty `~/.config/gtk-4.0/` directory on the desktop used for this
+check; another desktop may differ.
+
 While it runs, the AppImage mounts itself read-only under `/tmp/.mount_*` and
 removes the mount when it exits. The window toolkit also writes a 2-byte stub in
 `$XDG_RUNTIME_DIR/dconf/`. Neither survives the session.
@@ -52,9 +56,10 @@ The app has no upload path, no accounts, no telemetry, no updater, and no networ
 call at runtime. That was proven by a full conversion of this build inside a
 container with no network interface, with the whole process tree traced: zero
 `AF_INET` and zero `AF_INET6` sockets were opened. The method and its output are
-recorded in `docs/verification/2026-12-08/NETWORK.md`. That capture certifies the
-artifact it names, on Linux — not a different build, and not another operating
-system.
+recorded in `docs/verification/2026-12-08/NETWORK.md`, a file in the project's
+source tree that is not shipped inside the AppImage; the team can send it. That
+capture certifies the artifact it names, on Linux — not a different build or
+another operating system.
 
 ## Licences
 
@@ -90,12 +95,10 @@ missing, use the runtime's fallback:
 ```
 
 On first run, click Choose images or Choose folder, pick a format, and press
-Convert. Outputs land next to the originals or in the chosen folder, and the
-settings are the file named above. To update, replace the AppImage file; the
-settings file stays. To remove the app, delete the AppImage file and the
-settings directory.
-The prerequisite is x86-64 Linux with glibc 2.39 or newer, and a FUSE-capable
-desktop or the fallback above.
+Convert. Outputs land where the control above is set; the settings are the file
+named above. To update, replace the file; the settings stay. To remove it, delete
+the file and the settings directory. The prerequisite is x86-64 Linux with glibc
+2.39 or newer, and a FUSE-capable desktop or the fallback above.
 
 ## How to check it yourself
 
@@ -113,8 +116,8 @@ The same file can be unpacked and its documents read:
 ls squashfs-root/usr/share/doc/heic-image-converter/
 ```
 
-The network proof and the method that produced it are recorded in
-`docs/verification/2026-12-08/NETWORK.md`.
+The network proof and the method that produced it are in the project source tree,
+not in the AppImage; the team can send them.
 
 ## What this build does not promise
 

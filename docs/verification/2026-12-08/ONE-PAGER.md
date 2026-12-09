@@ -851,3 +851,86 @@ selftest: missing-path expect=fail(rule=repository path) observed=fail(rule=repo
 selftest: 8 cases passed
 selftest: PASS
 ```
+
+## Cold-read round 1 findings
+
+The first cold read — a fresh subagent given only the page as delivered, the
+AppImage, its `.sha256`, and a `photos/` folder — completed the conversion and
+answered all five questions, but stalled or guessed on three points. Each was a
+page defect. The fixes below are in `IT-ONE-PAGER.md` at the commit that carries
+this section.
+
+### 1. The network proof was not inspectable from the delivery
+
+The page named `docs/verification/2026-12-08/NETWORK.md` as the record of the
+method and its output, but never said where that file is. It is in the project's
+source tree, not inside the AppImage and not in the delivery folder, so the
+reader could not open the method or the trace.
+
+**Page change:** the sentence now reads "The method and its output are recorded
+in `docs/verification/2026-12-08/NETWORK.md`, a file in the project's source tree
+that is not shipped inside the AppImage; the team can send it." The check section
+says the same thing: "The network proof and the method that produced it are in
+the project source tree, not in the AppImage; the team can send them."
+
+The claim and its limit are unchanged: the capture still certifies the artifact
+it names, on Linux, not a different build or another operating system.
+
+### 2. The output-location control was ambiguous
+
+"By default outputs go next to the originals ... or into a folder you choose" did
+not say whether that is a picker or a toggle, so the reader guessed.
+
+**Page change:** the page names the control and its default: 'In the settings
+rail the output-location control reads "Next to the originals". Leave it, or
+click it to choose a folder.' That matches the app: the `SettingsRail.tsx` path
+button is labelled `Next to the originals` and its click handler opens the folder
+chooser; the default profile is `outputDir: null`, which the button renders as
+that label.
+
+### 3. Two picker paths were missing from the measured list
+
+During the cold read's file-chooser interaction, `~/.local/share/recently-used.xbel`
+(an XML list of the paths opened, no image data) and an empty
+`~/.config/gtk-4.0/` directory appeared. They are written by the file chooser,
+not by the conversion. They were **not** in the Task 3 measurement above: that
+run seeded its queue and never opened the file chooser, so its listing could not
+contain them.
+
+**Page change:** the page now lists both, in a paragraph of their own: "The file
+chooser, not the conversion, also writes `~/.local/share/recently-used.xbel` (an
+XML list of paths opened, no image data) and creates an empty
+`~/.config/gtk-4.0/` directory on the desktop used for this check; another
+desktop may differ." The last clause is there so the sentence stays true if a
+different desktop records this differently.
+
+### What moved to stay under the cap
+
+The fixes added seven lines; four were reclaimed by rewrapping or tightening
+prose with no fact removed: the `## What this is` opening ("on behalf of
+colleagues" → "for colleagues"; "and it is an alpha" → "and an alpha"), the
+`## What it does` quality sentence ("does not apply to it" → "does not apply";
+"only ever caps" → "only caps"), the `## How to run it` first-run paragraph (the
+update and removal sentences were shortened, and the restated output location now
+points at the control above), and the repeated network-proof sentence in
+`## How to check it yourself`. No required phrase, the `Alpha position:` line,
+the `Contact:` line, or the audience changed.
+
+### The page after the fix
+
+Run on the tree that carries this section:
+
+```sh
+scripts/verify-one-pager.sh
+```
+
+Observed, exit 0:
+
+```
+one-pager: 8 sections, 130 lines, 934 words, 4 shell blocks
+```
+
+`wc -l IT-ONE-PAGER.md` printed `130`; `grep -c '^## '` printed `8`; the
+`Alpha position:` line still matches `THIRD-PARTY-NOTICES.md` byte for byte
+(`grep -FxF "$(grep '^Alpha position:' THIRD-PARTY-NOTICES.md)" IT-ONE-PAGER.md`
+printed the line).
