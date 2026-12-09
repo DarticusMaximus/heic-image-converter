@@ -1651,6 +1651,8 @@ assertion and its eight-file list are unchanged; the one-pager is not a licence
 file and is checked separately. The deb/rpm bundles are untouched — Linux
 delivery is the AppImage.
 
-The page is written for university central IT, not staff. The network claim is
-the artifact's own, on Linux, and nothing wider. The licence position is the
-product manager's written risk decision, not a compliance clearance.
+The page is written for this department's IT staff, not university central IT
+and not staff; the accepted licence position covers this department only (see
+"PM acceptance (2026-12-09)"). The network claim is the artifact's own, on Linux,
+and nothing wider. The licence position is the product manager's written risk
+decision, not a compliance clearance.
