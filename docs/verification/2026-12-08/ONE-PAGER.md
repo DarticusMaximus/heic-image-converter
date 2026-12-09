@@ -1,0 +1,676 @@
+# The IT one-pager — measured disk footprint (feature 06, Task 3)
+
+**Status: draft.** This file carries Task 3 of feature 06 only: the measurement
+of what the packaged AppImage creates outside the folder it writes images into.
+It is **draft, completed in the recorded run** (Task 9 appends the page's
+content-check output, the bundled-file hash, the cold-read transcript, the
+recorded gates, and the five answers the reader produced). Nothing below is
+inferred: every value is copied from the scratch capture named under
+[Where the raw capture lives](#where-the-raw-capture-lives).
+
+No product source, UI, settings, metadata, or IPC behavior was changed for this
+task. The only committed change is this file; the harness lives outside the
+repository.
+
+## Certified inputs
+
+| Item | Value |
+|---|---|
+| Repository | `/home/darticus/Code/work/image-converter` |
+| Tree | `3dca2ed215b774c4621686f00b44dafec77d91ac`, `git status --porcelain` empty before the run |
+| Artifact | `src-tauri/target/appimage/heic-image-converter-0.1.0-x86_64.AppImage` |
+| Artifact size | 84,953,592 bytes |
+| Artifact SHA-256 | `1030527eadeb0c430bd9a23092b52cea6b529170eb16328656f35a19d3eb8583` |
+| Delivered sidecar | `heic-image-converter-0.1.0-x86_64.AppImage.sha256` carries the same digest |
+| AppImage runtime | `https://github.com/AppImage/type2-runtime/commit/fedfad5` (from `--appimage-version`) |
+| Fixtures | `src-tauri/tests/fixtures/{photo.heic,rotated.heic,mix-08-screenshot.png}` |
+| Container engine | `docker` |
+| Run timestamp | markers touched `2026-12-09 16:53:52.456822079 +0000` (the evidence folder keeps the feature's `2026-12-08` date) |
+
+## The clean image
+
+The existing feature-01 image was reused, not rebuilt. The tag is derived the
+way `scripts/appimage/clean-run.sh` derives it: SHA-256 over the pinned base
+digest, `scripts/appimage/clean-box.Dockerfile`, and
+`scripts/appimage/tests/inject-connect.c`, first 12 hex characters.
+
+```
+image tag: heic-appimage-clean:f49defd4eae3
+base image digest: sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+image id: sha256:0b43a77363b00453de0694b6c672ca339051386696952c746876c55bba160975
+repo digest: heic-appimage-clean@sha256:0b43a77363b00453de0694b6c672ca339051386696952c746876c55bba160975
+```
+
+`docker image inspect heic-appimage-clean:f49defd4eae3` succeeded, so the image
+was not rebuilt and its content is the feature-01 / feature-03 image.
+
+## The harness
+
+Scratch script, outside the repository, never committed:
+`/tmp/opencode/f06-task3/footprint.sh` (invocation log beside it:
+`/tmp/opencode/f06-task3/invocation.log`; per-run capture in
+`/tmp/opencode/f06-task3/out/`).
+
+It is an adaptation of `scripts/appimage/clean-run.sh`, not a new harness. It
+keeps that script's launch mechanics — the same clean image, the same
+`--network none --user 1000:1000 --device /dev/fuse --cap-add SYS_ADMIN`, the
+same Xvfb `:99`, the same three fixtures, the same
+`xdotool search --name 'HEIC Image Converter'` wait, the same
+`windowfocus` + `ctrl+Return` conversion loop, the same `ff d8 ff` output
+assertion, and the same SIGTERM-then-SIGKILL-after-10 s shutdown — and drops
+only the strace/network audit, which belongs to feature 03. It deliberately runs
+the **FUSE launch**, not `APPIMAGE_EXTRACT_AND_RUN`, because FUSE is what a
+recipient will run and its mount point is part of the footprint.
+
+What it adds:
+
+1. A fresh `HOME` at `/home/tester/footprint-home` and a fresh
+   `XDG_RUNTIME_DIR` at `/home/tester/footprint-runtime` (mode 700), created
+   inside the container, with `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`,
+   `XDG_DATA_HOME`, and `XDG_STATE_HOME` unset so every default lands inside the
+   fresh home.
+2. The artifact copied to `/home/tester/app.AppImage`, outside the fresh home,
+   and the three fixtures copied to `$HOME/photos`.
+3. A marker file touched in each of the three scopes immediately before launch:
+   `$HOME/.footprint-marker`, `$XDG_RUNTIME_DIR/.footprint-marker`,
+   `/tmp/.footprint-marker`.
+4. A mid-run snapshot while the app is alive, then the same `find` after
+   shutdown.
+
+### Exact invocation
+
+```sh
+bash /tmp/opencode/f06-task3/footprint.sh
+```
+
+### Container command
+
+```sh
+docker run --name "$container_name" \
+  --network none \
+  --user 1000:1000 \
+  --device /dev/fuse \
+  --cap-add SYS_ADMIN \
+  -e HOME=/home/tester/footprint-home \
+  -e XDG_RUNTIME_DIR=/home/tester/footprint-runtime \
+  -e DISPLAY=:99 \
+  -v "$artifact_abs:/mnt/artifact:ro" \
+  -v "$fixtures_dir:/mnt/fixtures:ro" \
+  -v "$work_dir:/work" \
+  "$image_tag" bash -c "$run_script"
+```
+
+Resolved: `artifact_abs` =
+`/home/darticus/Code/work/image-converter/src-tauri/target/appimage/heic-image-converter-0.1.0-x86_64.AppImage`;
+`fixtures_dir` =
+`/home/darticus/Code/work/image-converter/src-tauri/tests/fixtures`;
+`image_tag` = `heic-appimage-clean:f49defd4eae3`; `$work_dir` is a host
+`mktemp -d /tmp/opencode/f06-task3/work.XXXXXX` mounted at `/work` and removed by
+the scratch script's trap.
+
+## Markers and the empty baseline
+
+```
+footprint: markers touched immediately before launch:
+2026-12-09 16:53:52.456822079 +0000 | /home/tester/footprint-home/.footprint-marker
+2026-12-09 16:53:52.456822079 +0000 | /home/tester/footprint-runtime/.footprint-marker
+2026-12-09 16:53:52.456822079 +0000 | /tmp/.footprint-marker
+== baseline (paths newer than marker, before launch) ==
+baseline home entries: 0
+baseline runtime entries: 0
+baseline /tmp entries: 0
+```
+
+The baseline is empty in all three scopes: Xvfb was already up and had created
+`/tmp/.X11-unix/X99` and `/tmp/.X99-lock` before the markers, so they are older
+than the markers and cannot appear in any listing. Everything in the listings
+below therefore appeared after the app was launched.
+
+## Conversion result
+
+The window appeared in 0.3 s; one `ctrl+Return` produced the three JPEGs in
+2.3 s. Both proof points required by Task 3:
+
+```
+footprint: window "HEIC Image Converter" (id 2097155) after 0.3s
+footprint: sent ctrl+Return (attempt 1)
+footprint: 3 JPEGs valid after 2.3s, 1 ctrl+Return send(s)
+photo.jpg: 975 bytes, magic ffd8ff
+rotated.jpg: 1946 bytes, magic ffd8ff
+mix-08-screenshot.jpg: 40363 bytes, magic ffd8ff
+footprint: sources after conversion: unchanged
+```
+
+Source hashes before launch, from `/work/sources-before.sha256`:
+
+```
+d587fa84c312bba09b8ae02c3201774596d5e1b3254f66c5d11039effb2fb6f1  /home/tester/footprint-home/photos/photo.heic
+9818672eeb8a83a91c72905252a4b57396c57368eca67ba2c2af814572028e54  /home/tester/footprint-home/photos/rotated.heic
+3cbeeaeb8085b8220cc88af029e867c1016053b35e595b7a1fd8e092988790ca  /home/tester/footprint-home/photos/mix-08-screenshot.png
+```
+
+After the run, `sha256sum --quiet -c` over that file passed (`sources:
+unchanged`) and the three JPEGs were the only new image files; they are inside
+`photos/`, which every persistent listing below excludes.
+
+## Scope 1 — `$HOME` (persistent)
+
+### The exact `find`
+
+```sh
+find "$HOME" -xdev -newer "$HOME/.footprint-marker" \
+  ! -path "$HOME/photos" ! -path "$HOME/photos/*"
+```
+
+`-xdev` keeps container mounts out. The photos tree is excluded as the output
+folder. The listing is passed through `sort` so the record is stable; the set of
+paths is exactly what `find` printed.
+
+### Raw output (210 entries)
+
+```text
+/home/tester/footprint-home
+/home/tester/footprint-home/.cache
+/home/tester/footprint-home/.cache/fontconfig
+/home/tester/footprint-home/.cache/fontconfig/CACHEDIR.TAG
+/home/tester/footprint-home/.cache/fontconfig/cabbd14511b9e8a55e92af97fb3a0461-le64.cache-9
+/home/tester/footprint-home/.cache/fontconfig/e13b20fdb08344e0e664864cc2ede53d-le64.cache-9
+/home/tester/footprint-home/.cache/mesa_shader_cache
+/home/tester/footprint-home/.cache/mesa_shader_cache/04
+/home/tester/footprint-home/.cache/mesa_shader_cache/04/43a1c72227b484da4371821666f50cdb6d7f36
+/home/tester/footprint-home/.cache/mesa_shader_cache/04/82fc8fc2e117f4e5915f0b7bea68e9ddbf4ba6
+/home/tester/footprint-home/.cache/mesa_shader_cache/06
+/home/tester/footprint-home/.cache/mesa_shader_cache/06/e174aa05cf4a8932c62a2adf179019ec0876c3
+/home/tester/footprint-home/.cache/mesa_shader_cache/07
+/home/tester/footprint-home/.cache/mesa_shader_cache/07/83f67829c113cbb88cc4810e3a39966618e329
+/home/tester/footprint-home/.cache/mesa_shader_cache/08
+/home/tester/footprint-home/.cache/mesa_shader_cache/08/7c25d21b2afe7e7cf12ae4e2c0980d699f5ca3
+/home/tester/footprint-home/.cache/mesa_shader_cache/0a
+/home/tester/footprint-home/.cache/mesa_shader_cache/0a/742978356613ffb27e7ba67ce4b858cb926ab1
+/home/tester/footprint-home/.cache/mesa_shader_cache/0d
+/home/tester/footprint-home/.cache/mesa_shader_cache/0d/0102cd6f43a5f3880e1e6bb8370599fc0c9c0c
+/home/tester/footprint-home/.cache/mesa_shader_cache/0e
+/home/tester/footprint-home/.cache/mesa_shader_cache/0e/74ca29169c76815469f8034398ec48088e3de3
+/home/tester/footprint-home/.cache/mesa_shader_cache/0e/bf1a6f14f905d2a1f01cf46f8b43f8cd0f7f73
+/home/tester/footprint-home/.cache/mesa_shader_cache/13
+/home/tester/footprint-home/.cache/mesa_shader_cache/13/08f6346ab4539744cbace0aa3096db3fe8828e
+/home/tester/footprint-home/.cache/mesa_shader_cache/15
+/home/tester/footprint-home/.cache/mesa_shader_cache/15/371cfb335611912f7121f2f499a197e30836ae
+/home/tester/footprint-home/.cache/mesa_shader_cache/19
+/home/tester/footprint-home/.cache/mesa_shader_cache/19/ae8e259e26acec8dff8b747b6f037e1241b25d
+/home/tester/footprint-home/.cache/mesa_shader_cache/1b
+/home/tester/footprint-home/.cache/mesa_shader_cache/1b/67f74c1364ac1142c27d6e8031c0c401bbb658
+/home/tester/footprint-home/.cache/mesa_shader_cache/24
+/home/tester/footprint-home/.cache/mesa_shader_cache/24/4335bdaf5bae9a53098c7c40e8d3a20433823b
+/home/tester/footprint-home/.cache/mesa_shader_cache/27
+/home/tester/footprint-home/.cache/mesa_shader_cache/27/88f0298eb9fd40fbe09097d9d15ea84b04f097
+/home/tester/footprint-home/.cache/mesa_shader_cache/28
+/home/tester/footprint-home/.cache/mesa_shader_cache/28/4b1c2420d38bcb3b3f889f5712b958b88b080e
+/home/tester/footprint-home/.cache/mesa_shader_cache/2c
+/home/tester/footprint-home/.cache/mesa_shader_cache/2c/dad54e3c3a18673f66a1e9683e98b8deb02af2
+/home/tester/footprint-home/.cache/mesa_shader_cache/2d
+/home/tester/footprint-home/.cache/mesa_shader_cache/2d/2a6503a59978bd743ba58211bcac65dd50e639
+/home/tester/footprint-home/.cache/mesa_shader_cache/2f
+/home/tester/footprint-home/.cache/mesa_shader_cache/2f/cecda041235a9c7f6fa7e1f21fab7deea3006e
+/home/tester/footprint-home/.cache/mesa_shader_cache/31
+/home/tester/footprint-home/.cache/mesa_shader_cache/31/6573de7a72e30e0fd35f51a614ebca6304d560
+/home/tester/footprint-home/.cache/mesa_shader_cache/32
+/home/tester/footprint-home/.cache/mesa_shader_cache/32/970606903b9ea974688ba63b2460c5a41021e8
+/home/tester/footprint-home/.cache/mesa_shader_cache/32/ecd6ac6c8ec973da1d46f9fcc7a56785dfd873
+/home/tester/footprint-home/.cache/mesa_shader_cache/39
+/home/tester/footprint-home/.cache/mesa_shader_cache/39/b67177893afee0d7fd35aea14102598b4b7722
+/home/tester/footprint-home/.cache/mesa_shader_cache/40
+/home/tester/footprint-home/.cache/mesa_shader_cache/40/5eccef11adc3379265bccddac497908d159052
+/home/tester/footprint-home/.cache/mesa_shader_cache/46
+/home/tester/footprint-home/.cache/mesa_shader_cache/46/7c21c25b55545473dd1bae0897f722872279ea
+/home/tester/footprint-home/.cache/mesa_shader_cache/4a
+/home/tester/footprint-home/.cache/mesa_shader_cache/4a/cf54218baf94c964a3bc05fc420c20c57360ba
+/home/tester/footprint-home/.cache/mesa_shader_cache/4c
+/home/tester/footprint-home/.cache/mesa_shader_cache/4c/dbafd238b5b6a3ebf0f36570071da5a301ba11
+/home/tester/footprint-home/.cache/mesa_shader_cache/4d
+/home/tester/footprint-home/.cache/mesa_shader_cache/4d/4ebbbf4a02b5c06a189b428efc02e74adb7670
+/home/tester/footprint-home/.cache/mesa_shader_cache/4e
+/home/tester/footprint-home/.cache/mesa_shader_cache/4e/51b0a2740148da43a1de6b1ea858274cd89167
+/home/tester/footprint-home/.cache/mesa_shader_cache/50
+/home/tester/footprint-home/.cache/mesa_shader_cache/50/5252cae4ac9c3c0ce078c4db35f0c49b21c622
+/home/tester/footprint-home/.cache/mesa_shader_cache/5c
+/home/tester/footprint-home/.cache/mesa_shader_cache/5c/5438cce0cd4b5db41e0206d70af738a74162aa
+/home/tester/footprint-home/.cache/mesa_shader_cache/5d
+/home/tester/footprint-home/.cache/mesa_shader_cache/5d/efecf6634febc23587177fafb0a5f0d9b9173b
+/home/tester/footprint-home/.cache/mesa_shader_cache/65
+/home/tester/footprint-home/.cache/mesa_shader_cache/65/865112d5e95168537b38b2643d2c6548d3201d
+/home/tester/footprint-home/.cache/mesa_shader_cache/68
+/home/tester/footprint-home/.cache/mesa_shader_cache/68/85df2ddc9ac762c7a16b5d89794fc9057c1d69
+/home/tester/footprint-home/.cache/mesa_shader_cache/68/f9126756401c5ee2d3df4b362965354627c30d
+/home/tester/footprint-home/.cache/mesa_shader_cache/69
+/home/tester/footprint-home/.cache/mesa_shader_cache/69/3bfa48a49aefd067010e9a2d46c8de566fb344
+/home/tester/footprint-home/.cache/mesa_shader_cache/69/4f48f33878c997b8d1c8f720851153876e63fc
+/home/tester/footprint-home/.cache/mesa_shader_cache/69/c4abc2368cdb445f30468d9674c0b7f6dddb64
+/home/tester/footprint-home/.cache/mesa_shader_cache/6c
+/home/tester/footprint-home/.cache/mesa_shader_cache/6c/f72f3cd8633b8191a48c2fc2f3b8a3e9e85c0a
+/home/tester/footprint-home/.cache/mesa_shader_cache/70
+/home/tester/footprint-home/.cache/mesa_shader_cache/70/52759c4cbeda2d57f203f0b7f33bfde1de266e
+/home/tester/footprint-home/.cache/mesa_shader_cache/71
+/home/tester/footprint-home/.cache/mesa_shader_cache/71/6a60a7d880a6d471d9675675d1b54e0dc1e65e
+/home/tester/footprint-home/.cache/mesa_shader_cache/7e
+/home/tester/footprint-home/.cache/mesa_shader_cache/7e/c26434413c45c0d7743a028bb4f9cf257fe329
+/home/tester/footprint-home/.cache/mesa_shader_cache/82
+/home/tester/footprint-home/.cache/mesa_shader_cache/82/0e668d340564d2f9271e9b70fcb049c5286a6e
+/home/tester/footprint-home/.cache/mesa_shader_cache/82/5b1f2833286c4073561a627241bf495c63f42a
+/home/tester/footprint-home/.cache/mesa_shader_cache/83
+/home/tester/footprint-home/.cache/mesa_shader_cache/83/c407574237504ac5d15db9a1680a107cc7e574
+/home/tester/footprint-home/.cache/mesa_shader_cache/86
+/home/tester/footprint-home/.cache/mesa_shader_cache/86/51410e7647d1b1bd6c96c483399908a54c4094
+/home/tester/footprint-home/.cache/mesa_shader_cache/87
+/home/tester/footprint-home/.cache/mesa_shader_cache/87/1109aae6ea11015d53b826b53129269895ae8e
+/home/tester/footprint-home/.cache/mesa_shader_cache/8d
+/home/tester/footprint-home/.cache/mesa_shader_cache/8d/94c117a4ec06940840cf4933a2f6c22cb65501
+/home/tester/footprint-home/.cache/mesa_shader_cache/8f
+/home/tester/footprint-home/.cache/mesa_shader_cache/8f/df3869ebff0cef37c287d170a16e1a42145b0d
+/home/tester/footprint-home/.cache/mesa_shader_cache/90
+/home/tester/footprint-home/.cache/mesa_shader_cache/90/908d28b01bf57229c3f869ef65ad5ce7cb7355
+/home/tester/footprint-home/.cache/mesa_shader_cache/91
+/home/tester/footprint-home/.cache/mesa_shader_cache/91/86a455f29abf1075d6da784a0443d5923eae87
+/home/tester/footprint-home/.cache/mesa_shader_cache/92
+/home/tester/footprint-home/.cache/mesa_shader_cache/92/7c9e7fa14743ef489a45bfb5627f51198bdece
+/home/tester/footprint-home/.cache/mesa_shader_cache/94
+/home/tester/footprint-home/.cache/mesa_shader_cache/94/fb68953f45d89e850684b756457b9fbc514658
+/home/tester/footprint-home/.cache/mesa_shader_cache/97
+/home/tester/footprint-home/.cache/mesa_shader_cache/97/9d1d8e8bc5d5cc5df1a36aa3f2a2a3e4caaa29
+/home/tester/footprint-home/.cache/mesa_shader_cache/97/cd09a4c343a4cde7a9297d71807ecb493b34bf
+/home/tester/footprint-home/.cache/mesa_shader_cache/98
+/home/tester/footprint-home/.cache/mesa_shader_cache/98/d0bb2dea709e63572ac64356a989846b8f0c34
+/home/tester/footprint-home/.cache/mesa_shader_cache/99
+/home/tester/footprint-home/.cache/mesa_shader_cache/99/95f320a946d4fa55cbc3532cc5ed8a5f341949
+/home/tester/footprint-home/.cache/mesa_shader_cache/9b
+/home/tester/footprint-home/.cache/mesa_shader_cache/9b/b0b59b9e86edea9768ea5682777fe23dffe4c6
+/home/tester/footprint-home/.cache/mesa_shader_cache/9e
+/home/tester/footprint-home/.cache/mesa_shader_cache/9e/5391e9554a42bfce225bfd420de58000c4e49e
+/home/tester/footprint-home/.cache/mesa_shader_cache/a0
+/home/tester/footprint-home/.cache/mesa_shader_cache/a0/08d1614fa75360b492f6d13efd7a8567aacf97
+/home/tester/footprint-home/.cache/mesa_shader_cache/a0/d173d342950628f6821197ad6e0e2fd6347770
+/home/tester/footprint-home/.cache/mesa_shader_cache/a1
+/home/tester/footprint-home/.cache/mesa_shader_cache/a1/c5e595bf1ad06a37e175c541fa5661b647e28f
+/home/tester/footprint-home/.cache/mesa_shader_cache/a2
+/home/tester/footprint-home/.cache/mesa_shader_cache/a2/22a5525c181d37e6c68b672d511b9409d39cf7
+/home/tester/footprint-home/.cache/mesa_shader_cache/a2/5e2dfd4411ce09695bdb522a6f44be84fa95f2
+/home/tester/footprint-home/.cache/mesa_shader_cache/a2/d5620d5682edb5358f472aec3c16538c2b3693
+/home/tester/footprint-home/.cache/mesa_shader_cache/a6
+/home/tester/footprint-home/.cache/mesa_shader_cache/a6/e1edca6612f2731be3cfcf66560e8f19fc4b81
+/home/tester/footprint-home/.cache/mesa_shader_cache/a8
+/home/tester/footprint-home/.cache/mesa_shader_cache/a8/964ed547173c90094224b6fc7fae70669ed317
+/home/tester/footprint-home/.cache/mesa_shader_cache/aa
+/home/tester/footprint-home/.cache/mesa_shader_cache/aa/7c7344f6f4e3145c9bf873b588720dae9a3b77
+/home/tester/footprint-home/.cache/mesa_shader_cache/ab
+/home/tester/footprint-home/.cache/mesa_shader_cache/ab/1dbfe97683ef040f3f881fb11699e255cf4afe
+/home/tester/footprint-home/.cache/mesa_shader_cache/ac
+/home/tester/footprint-home/.cache/mesa_shader_cache/ac/25e32d79aea4ffa6975db476011181adf55ceb
+/home/tester/footprint-home/.cache/mesa_shader_cache/ae
+/home/tester/footprint-home/.cache/mesa_shader_cache/ae/2de722f10189bc2642488af7d87dbe523c446c
+/home/tester/footprint-home/.cache/mesa_shader_cache/af
+/home/tester/footprint-home/.cache/mesa_shader_cache/af/392b2952edc3db0adfe6f65a57d34212bffce5
+/home/tester/footprint-home/.cache/mesa_shader_cache/b1
+/home/tester/footprint-home/.cache/mesa_shader_cache/b1/8f2dca3c01f5cc70acdf36c9e59f310c775efa
+/home/tester/footprint-home/.cache/mesa_shader_cache/b2
+/home/tester/footprint-home/.cache/mesa_shader_cache/b2/c8ad206bc6039452b2573cdb2d7b75f91717c0
+/home/tester/footprint-home/.cache/mesa_shader_cache/b7
+/home/tester/footprint-home/.cache/mesa_shader_cache/b7/69edc045671dbbedec151eb9ad93a7d9e13c63
+/home/tester/footprint-home/.cache/mesa_shader_cache/bb
+/home/tester/footprint-home/.cache/mesa_shader_cache/bb/b276a50f497288649c37722cc590c9dfa09608
+/home/tester/footprint-home/.cache/mesa_shader_cache/bd
+/home/tester/footprint-home/.cache/mesa_shader_cache/bd/b8073f8027552b33547952936a05bf246f5d81
+/home/tester/footprint-home/.cache/mesa_shader_cache/bf
+/home/tester/footprint-home/.cache/mesa_shader_cache/bf/69dfe2bb2fad97b574718a4531f22f84666d36
+/home/tester/footprint-home/.cache/mesa_shader_cache/c1
+/home/tester/footprint-home/.cache/mesa_shader_cache/c1/c5deff99b1f042ce1a1fc550372199c722e4a0
+/home/tester/footprint-home/.cache/mesa_shader_cache/c2
+/home/tester/footprint-home/.cache/mesa_shader_cache/c2/a03937b700d97fb73cf1c94400553c958871f3
+/home/tester/footprint-home/.cache/mesa_shader_cache/ca
+/home/tester/footprint-home/.cache/mesa_shader_cache/ca/4d7a0cd1ad6b00c8cff3bfe016586317adfa92
+/home/tester/footprint-home/.cache/mesa_shader_cache/d3
+/home/tester/footprint-home/.cache/mesa_shader_cache/d3/360167e780f81360c4d7b9773838710fa13e35
+/home/tester/footprint-home/.cache/mesa_shader_cache/d7
+/home/tester/footprint-home/.cache/mesa_shader_cache/d7/36aad847a548808d3b913bacd07d07555e23c6
+/home/tester/footprint-home/.cache/mesa_shader_cache/d7/ba2f8b441e37c459426e5e08b3bd329cd7acb9
+/home/tester/footprint-home/.cache/mesa_shader_cache/d8
+/home/tester/footprint-home/.cache/mesa_shader_cache/d8/2b1fbb7b21f07186cdd9cd2c0e848b0e8e7f40
+/home/tester/footprint-home/.cache/mesa_shader_cache/d8/f860ce2dc910b7a28a7dca8606fb029ed25f85
+/home/tester/footprint-home/.cache/mesa_shader_cache/d8/f8e300a3cb78b0e0aaca924349ae13eaea25b7
+/home/tester/footprint-home/.cache/mesa_shader_cache/d9
+/home/tester/footprint-home/.cache/mesa_shader_cache/d9/4143f25a22f6ce874260bc516c788c477936a6
+/home/tester/footprint-home/.cache/mesa_shader_cache/db
+/home/tester/footprint-home/.cache/mesa_shader_cache/db/e20a36c854fb15cfe7f94777c88a20fae55cf6
+/home/tester/footprint-home/.cache/mesa_shader_cache/dc
+/home/tester/footprint-home/.cache/mesa_shader_cache/dc/ac611c5f564c45484bfc6039c62e9cc6a71a0a
+/home/tester/footprint-home/.cache/mesa_shader_cache/dc/ce9988f53411ee0ae896c8041f011582a9d30a
+/home/tester/footprint-home/.cache/mesa_shader_cache/e0
+/home/tester/footprint-home/.cache/mesa_shader_cache/e0/37474993439e74c7a799d702862e6c4efc33b2
+/home/tester/footprint-home/.cache/mesa_shader_cache/e2
+/home/tester/footprint-home/.cache/mesa_shader_cache/e2/06fbde58837b5e2701e7c247410d86333b3d37
+/home/tester/footprint-home/.cache/mesa_shader_cache/ec
+/home/tester/footprint-home/.cache/mesa_shader_cache/ec/b8fac32268c0118e5ffc650c4b6a1f79b292fb
+/home/tester/footprint-home/.cache/mesa_shader_cache/ec/ea9a45a3ef59ec2af52a139ce3aaf7f85ee268
+/home/tester/footprint-home/.cache/mesa_shader_cache/ed
+/home/tester/footprint-home/.cache/mesa_shader_cache/ed/00a11690d4f6783bd7434d2f72939cf24e3b9c
+/home/tester/footprint-home/.cache/mesa_shader_cache/ed/8397648d0820a9d2f5478fe48c58be99db2a24
+/home/tester/footprint-home/.cache/mesa_shader_cache/ef
+/home/tester/footprint-home/.cache/mesa_shader_cache/ef/c1ac9dca56af46cc8d2c42599dd484b65baf0c
+/home/tester/footprint-home/.cache/mesa_shader_cache/fa
+/home/tester/footprint-home/.cache/mesa_shader_cache/fa/d7ce25ba7c14547665ba5158b4a3b83e2ce170
+/home/tester/footprint-home/.cache/mesa_shader_cache/fc
+/home/tester/footprint-home/.cache/mesa_shader_cache/fc/51a8c061181c63ef641def8d54db0bcf2650d1
+/home/tester/footprint-home/.cache/mesa_shader_cache/index
+/home/tester/footprint-home/.cache/mesa_shader_cache/marker
+/home/tester/footprint-home/.config
+/home/tester/footprint-home/.config/io.darticus.heicconverter
+/home/tester/footprint-home/.config/io.darticus.heicconverter/settings.json
+/home/tester/footprint-home/.local
+/home/tester/footprint-home/.local/share
+/home/tester/footprint-home/.local/share/io.darticus.heicconverter
+/home/tester/footprint-home/.local/share/io.darticus.heicconverter/CacheStorage
+/home/tester/footprint-home/.local/share/io.darticus.heicconverter/CacheStorage/salt
+/home/tester/footprint-home/.local/share/io.darticus.heicconverter/WebKitCache
+/home/tester/footprint-home/.local/share/io.darticus.heicconverter/WebKitCache/Version 17
+/home/tester/footprint-home/.local/share/io.darticus.heicconverter/WebKitCache/Version 17/Blobs
+/home/tester/footprint-home/.local/share/io.darticus.heicconverter/WebKitCache/Version 17/salt
+/home/tester/footprint-home/.local/share/io.darticus.heicconverter/hsts-storage.sqlite
+/home/tester/footprint-home/.local/share/io.darticus.heicconverter/mediakeys
+/home/tester/footprint-home/.local/share/io.darticus.heicconverter/mediakeys/v1
+/home/tester/footprint-home/.local/share/io.darticus.heicconverter/mediakeys/v1/salt
+/home/tester/footprint-home/.local/share/io.darticus.heicconverter/storage
+/home/tester/footprint-home/.local/share/io.darticus.heicconverter/storage/salt
+```
+
+### Type and size for each entry
+
+The full annotated output (`stat -c '%F | %s bytes | %A | %U:%G | %n'` over the
+listing) has 210 lines. It is reproduced in full below except that the 186
+`mesa_shader_cache` entries are summarised in the next subsection: they are one
+artefact, one family, and printing 186 identical rows would hide the 24 rows
+that matter.
+
+```text
+directory | 84 bytes | drwx------ | tester:tester | /home/tester/footprint-home
+directory | 54 bytes | drwx------ | tester:tester | /home/tester/footprint-home/.cache
+directory | 204 bytes | drwxr-xr-x | tester:tester | /home/tester/footprint-home/.cache/fontconfig
+regular file | 200 bytes | -rw-r--r-- | tester:tester | /home/tester/footprint-home/.cache/fontconfig/CACHEDIR.TAG
+regular file | 173664 bytes | -rw-r--r-- | tester:tester | /home/tester/footprint-home/.cache/fontconfig/cabbd14511b9e8a55e92af97fb3a0461-le64.cache-9
+regular file | 53936 bytes | -rw-r--r-- | tester:tester | /home/tester/footprint-home/.cache/fontconfig/e13b20fdb08344e0e664864cc2ede53d-le64.cache-9
+directory | 50 bytes | drwxr-xr-x | tester:tester | /home/tester/footprint-home/.config
+directory | 26 bytes | drwxr-xr-x | tester:tester | /home/tester/footprint-home/.config/io.darticus.heicconverter
+regular file | 111 bytes | -rw------- | tester:tester | /home/tester/footprint-home/.config/io.darticus.heicconverter/settings.json
+directory | 10 bytes | drwxr-xr-x | tester:tester | /home/tester/footprint-home/.local
+directory | 50 bytes | drwxr-xr-x | tester:tester | /home/tester/footprint-home/.local/share
+directory | 116 bytes | drwxr-xr-x | tester:tester | /home/tester/footprint-home/.local/share/io.darticus.heicconverter
+directory | 8 bytes | drwxr-xr-x | tester:tester | /home/tester/footprint-home/.local/share/io.darticus.heicconverter/CacheStorage
+regular file | 8 bytes | -rw------- | tester:tester | /home/tester/footprint-home/.local/share/io.darticus.heicconverter/CacheStorage/salt
+directory | 20 bytes | drwxr-xr-x | tester:tester | /home/tester/footprint-home/.local/share/io.darticus.heicconverter/WebKitCache
+directory | 18 bytes | drwxr-xr-x | tester:tester | /home/tester/footprint-home/.local/share/io.darticus.heicconverter/WebKitCache/Version 17
+directory | 0 bytes | drwxr-xr-x | tester:tester | /home/tester/footprint-home/.local/share/io.darticus.heicconverter/WebKitCache/Version 17/Blobs
+regular file | 8 bytes | -rw------- | tester:tester | /home/tester/footprint-home/.local/share/io.darticus.heicconverter/WebKitCache/Version 17/salt
+regular file | 12288 bytes | -rw-r--r-- | tester:tester | /home/tester/footprint-home/.local/share/io.darticus.heicconverter/hsts-storage.sqlite
+directory | 4 bytes | drwxr-xr-x | tester:tester | /home/tester/footprint-home/.local/share/io.darticus.heicconverter/mediakeys
+directory | 8 bytes | drwxr-xr-x | tester:tester | /home/tester/footprint-home/.local/share/io.darticus.heicconverter/mediakeys/v1
+regular file | 8 bytes | -rw------- | tester:tester | /home/tester/footprint-home/.local/share/io.darticus.heicconverter/mediakeys/v1/salt
+directory | 8 bytes | drwxr-xr-x | tester:tester | /home/tester/footprint-home/.local/share/io.darticus.heicconverter/storage
+regular file | 8 bytes | -rw------- | tester:tester | /home/tester/footprint-home/.local/share/io.darticus.heicconverter/storage/salt
+```
+
+The 186 `~/.cache/mesa_shader_cache` entries, from the same annotated output:
+84 directories (the two-character fan-out shards), 101 regular files, and 1
+empty regular file, sizes 0 to 1,310,728 bytes; the two files named `index` and
+`marker` are regular files. Every one of them is the shader cache described
+below, and none is an image.
+
+### What each persistent path is
+
+| Path | Type, size | What it is |
+|---|---|---|
+| `$HOME` | directory | The home directory itself; its mtime changed when `.cache`, `.config`, and `.local` were created. It is a container, not new data. |
+| `$HOME/.cache` | directory | Parent of the caches below. Container only. |
+| `$HOME/.cache/fontconfig/` | directory + 3 regular files, 227,800 bytes | fontconfig's font-metric cache for the text the window draws: `CACHEDIR.TAG`, and two `*-le64.cache-9` files. Compiled font data, not images. |
+| `$HOME/.cache/mesa_shader_cache/` | 186 entries, 1,592,618 bytes | The graphics driver's compiled-shader cache, written by Mesa's software renderer when the window's webview creates a GL context (Xvfb has no DRI3, so llvmpipe renders). Compiled shader binaries, not images. |
+| `$HOME/.config` | directory | Parent of the settings directory. Container only. |
+| `$HOME/.config/io.darticus.heicconverter/` | directory | The app's config directory. |
+| `$HOME/.config/io.darticus.heicconverter/settings.json` | regular file, 111 bytes, mode 0600 | The app's settings file: the five settings keys as readable JSON. Quoted in full below. |
+| `$HOME/.local`, `$HOME/.local/share` | directories | Parents of the webview data directory. Containers only. |
+| `$HOME/.local/share/io.darticus.heicconverter/` | directory, 12,320 bytes in total | The embedded webview's data directory (WebKitGTK names the directory after the app id). Contains the six stores in the next five rows. |
+| `…/CacheStorage/` + `salt` | directory + regular file, 8 bytes | Salt for WebKit's cache-storage backend. No cache entries were written. |
+| `…/WebKitCache/Version 17/` | directory + `Blobs/` dir + `salt` file | WebKit's network cache directory and its salt. `Blobs` is empty: the app loads no remote page, so no cached content. |
+| `…/hsts-storage.sqlite` | regular file, 12,288 bytes | WebKit's HTTP Strict Transport Security database. Inspected on the host: one table, `soup_hsts_policies`, **0 rows** — no site was ever visited. |
+| `…/mediakeys/v1/salt` | regular file, 8 bytes | Salt for WebKit's media-key store; no keys were stored. |
+| `…/storage/salt` | regular file, 8 bytes | Salt for WebKit's general web storage; no origin database exists. |
+
+### The settings file, in full
+
+```
+present: /home/tester/footprint-home/.config/io.darticus.heicconverter/settings.json
+--- contents ---
+{
+  "format": "jpeg",
+  "quality": "high",
+  "maxDimension": null,
+  "outputDir": null,
+  "overwrite": false
+}
+--- end ---
+regular file | 111 bytes | -rw------- | /home/tester/footprint-home/.config/io.darticus.heicconverter/settings.json
+```
+
+So yes: the persistent set contains
+`~/.config/io.darticus.heicconverter/settings.json`. It was created at launch
+from the fresh profile, before any interaction, and its contents are the
+documented defaults (JPEG / High / original size / next to the originals /
+overwrite off) — no image data, no paths to the user's files. Mode `0600` means
+the user can read, edit, and delete it.
+
+## Scope 2 — `$XDG_RUNTIME_DIR` (ephemeral)
+
+### The exact `find`
+
+```sh
+find "$XDG_RUNTIME_DIR" -xdev -newer "$XDG_RUNTIME_DIR/.footprint-marker"
+```
+
+### Raw output (3 entries) and type/size
+
+```text
+/home/tester/footprint-runtime
+/home/tester/footprint-runtime/dconf
+/home/tester/footprint-runtime/dconf/user
+
+directory | 44 bytes | drwx------ | tester:tester | /home/tester/footprint-runtime
+directory | 8 bytes | drwx------ | tester:tester | /home/tester/footprint-runtime/dconf
+regular file | 2 bytes | -rw------- | tester:tester | /home/tester/footprint-runtime/dconf/user
+```
+
+`$XDG_RUNTIME_DIR` itself and `dconf/` are directories whose mtime changed when
+`dconf/user` was created; `dconf/user` is the only file.
+
+### What `dconf/user` is
+
+It is dconf's runtime database — the 2-byte stub GTK's settings backend creates
+in `$XDG_RUNTIME_DIR/dconf/` when a GTK program starts. `od -c` on a copy taken
+while the app was alive shows exactly two NUL bytes:
+
+```
+0000000  \0  \0
+0000002
+```
+
+It holds no settings of any kind; the app's settings are the JSON file above.
+It lives on a tmpfs-backed runtime directory that the session removes, and it is
+in any case recreated from defaults. Nothing under `$XDG_RUNTIME_DIR` is
+persistent.
+
+## Scope 3 — `/tmp` (ephemeral)
+
+### The exact `find`
+
+```sh
+find /tmp -xdev -newer /tmp/.footprint-marker \
+  ! -path /tmp/.X11-unix ! -path '/tmp/.X11-unix/*' ! -path /tmp/.X99-lock
+```
+
+The two Xvfb paths are excluded because they belong to the harness's display,
+not the app, and they predate the marker anyway.
+
+### Raw output (1 entry) and type/size, after shutdown
+
+```text
+/tmp
+
+directory | 70 bytes | drwxrwxrwt | root:root | /tmp
+```
+
+Only `/tmp` itself — a directory whose mtime changed when the AppImage's mount
+point appeared. **Nothing the app created survives in `/tmp` after it exits.**
+
+### What was there while it ran
+
+From `/tmp` taken mid-run, while the app was alive:
+
+```text
+total 4
+drwxrwxrwt 1 root   root   108 Dec  9 16:53 .
+drwxr-xr-x 1 root   root    28 Dec  9 16:53 ..
+drwxrwxrwt 1 tester tester   6 Dec  9 16:53 .X11-unix
+-r--r--r-- 1 tester tester  11 Dec  9 16:53 .X99-lock
+-rw-r--r-- 1 tester tester   0 Dec  9 16:53 .footprint-marker
+drwxr-xr-x 4 root   root     0 Dec  9 16:13 .mount_app.ApPHDbaD
+```
+
+`/tmp/.mount_app.ApPHDbaD` is the AppImage runtime's FUSE mount: the runtime
+mounts the squashfs image read-only there and runs the app from inside it. The
+mount table confirmed it, and the mount root listed the payload's top level:
+
+```text
+mount point while alive: /tmp/.mount_app.ApPHDbaD
+  directory | 0 bytes | drwxr-xr-x | /tmp/.mount_app.ApPHDbaD
+app.AppImage on /tmp/.mount_app.ApPHDbaD type fuse.app.AppImage (ro,nosuid,nodev,relatime,user_id=1000,group_id=1000)
+  top-level entries inside: .DirIcon AppRun AppRun.wrapped HEIC Image Converter.desktop HEIC Image Converter.png apprun-hooks heic-image-converter.png usr 
+```
+
+`.X11-unix` and `.X99-lock` are the harness's X server, created before the
+marker. On shutdown the runtime removed the mount without any urging from the
+harness:
+
+```
+footprint: AppImage mount points after the app exited: /tmp/.mount_app.ApPHDbaD
+footprint: AppImage mount points remaining: <none>
+```
+
+That row is why the post-shutdown `find` is just `/tmp`: the FUSE mount root
+inherits the image's build-time mtime, so `-newer` never matched it, and it was
+gone by the time the listing ran.
+
+## The three questions, answered
+
+### 1. Which persistent paths does the app create or write?
+
+Four families, all under `$HOME`:
+
+1. `~/.config/io.darticus.heicconverter/settings.json` — yes, it is in the
+   listing, and its contents are quoted above.
+2. `~/.cache/fontconfig/` — fontconfig's font cache.
+3. `~/.cache/mesa_shader_cache/` — the graphics driver's shader cache.
+4. `~/.local/share/io.darticus.heicconverter/` — the embedded webview's data
+   directory (cache salts, an empty HSTS database, empty cache blobs).
+
+The rest of the persistent listing is directories that only changed mtime
+because one of those four families was created inside them.
+
+### 2. Which paths under `$XDG_RUNTIME_DIR` and `/tmp` are ephemeral, and what are they?
+
+- `$XDG_RUNTIME_DIR/dconf/user` — dconf's 2-byte runtime settings stub, created
+  by GTK when the window starts. Removed with the runtime directory.
+- `$XDG_RUNTIME_DIR/dconf/` and `$XDG_RUNTIME_DIR` itself — containers whose
+  mtime changed.
+- `/tmp/.mount_app.*` — the AppImage runtime's read-only FUSE mount of the
+  artifact, present only while the app runs and removed when it exits.
+- After shutdown, `/tmp` holds no app-created path at all.
+
+### 3. Does the app write anything else persistent?
+
+Not beyond the four families in answer 1. Specifically measured as absent in the
+fresh home after the run:
+
+- no log file (`find $HOME -name '*.log' -o -name '*.txt'` → 0);
+- no crash dump (`core`, `core.*`, `*.dmp`, `*.crash` → 0);
+- no localStorage database (`localstorage*` → 0) and no origin storage
+  database, only the eight-byte `storage/salt`;
+- no image, thumbnail, or output file outside `photos/`.
+
+The scratch run also captured the whole `$HOME` tree (`/tmp/opencode/f06-task3/out/home-tree.txt`)
+and the runtime directory (`…/runtime-tree.txt`); the tree matches the listing
+above with the photos and the harness's own marker added.
+
+## What the page author must say
+
+The page's `## What it writes and where` section already claims the settings
+path and the next-to-the-originals default. For the measured extras it must
+carry one sentence per family, in the spec's "the app also writes X; it contains
+Y, not your images" shape:
+
+1. **Settings** — the app also writes its settings to
+   `~/.config/io.darticus.heicconverter/settings.json`; it contains the five
+   choices as readable JSON, not your images. (Already required by §1.)
+2. **Font cache** — the app also writes a font cache under
+   `~/.cache/fontconfig`; it contains the system's text-measurement cache, not
+   your images.
+3. **Shader cache** — the app also writes a graphics-driver shader cache under
+   `~/.cache/mesa_shader_cache` (the directory name follows the graphics driver
+   on the machine); it contains compiled rendering code, not your images.
+4. **Webview data** — the app also writes its embedded window's data under
+   `~/.local/share/io.darticus.heicconverter`; it contains cache salts, an empty
+   security-policy database, and no page data, not your images.
+5. **Ephemeral** — while it runs, the AppImage mounts itself read-only under
+   `/tmp/.mount_*` and removes it on exit, and the window toolkit writes a
+   2-byte stub in `$XDG_RUNTIME_DIR/dconf/`; neither survives the session.
+
+Two constraints on the wording:
+
+- Do **not** write "the app writes nothing else". It writes the three caches and
+  the webview data directory; a claim of nothing would be false and IT can see
+  the files.
+- Do **not** promise the exact shader-cache path on every machine. It is Mesa's
+  path on the measured machine; the sentence above says the name follows the
+  driver, which is true and cannot drift into a false absolute.
+- The page has a 130-line cap; grouping the three caches and the webview data in
+  one short paragraph, with the parents not mentioned, keeps it inside the cap
+  without dropping a path.
+
+## Limits of this measurement
+
+- It is one run on one machine, fresh profile, default settings, three fixtures,
+  through the FUSE launch. It does not measure a settings change (which would
+  rewrite `settings.json`), a chosen output folder (which writes only under that
+  folder), or a second launch.
+- The shader cache is environment-dependent by nature: under Xvfb the app gets
+  software GL and Mesa writes `mesa_shader_cache`. On a machine with a different
+  driver the cache directory is the driver's; what does not change is that it
+  holds no image data. The page says so in those terms.
+- `-xdev` means a mount inside a scope would not be descended; none exists in
+  these scopes.
+- The `find` listings are post-shutdown. The mid-run snapshot is kept beside
+  them because `/tmp/.mount_*` cannot appear post-shutdown (it is removed, and
+  its mtime comes from the image).
+
+## Where the raw capture lives
+
+Scratch, outside the repository, deleted with the machine's temp space:
+
+```
+/tmp/opencode/f06-task3/footprint.sh          the harness (this file's method)
+/tmp/opencode/f06-task3/invocation.log        host-side stdout of the run
+/tmp/opencode/f06-task3/out/run.log           container stdout, verbatim
+/tmp/opencode/f06-task3/out/final-home.txt    scope 1 raw find
+/tmp/opencode/f06-task3/out/final-home.stat.txt
+/tmp/opencode/f06-task3/out/final-runtime.txt scope 2 raw find
+/tmp/opencode/f06-task3/out/final-runtime.stat.txt
+/tmp/opencode/f06-task3/out/final-tmp.txt     scope 3 raw find
+/tmp/opencode/f06-task3/out/final-tmp.stat.txt
+/tmp/opencode/f06-task3/out/midrun-*.txt      the while-alive snapshot
+/tmp/opencode/f06-task3/out/settings.json     copy of the measured settings file
+/tmp/opencode/f06-task3/out/hsts-storage.sqlite
+```
