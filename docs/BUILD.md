@@ -888,6 +888,42 @@ full redistribution compliance. The open codec obligations (F01–F03) are
 untouched — see [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md) §3–§4 and
 `docs/HEIC-SOURCE-REVIEW.md` §12.
 
+### The IT one-pager
+
+`IT-ONE-PAGER.md` is the document handed to this department's IT staff when the
+AppImage is handed over: what the app does, where it writes, the no-network
+proof, the licence position, and how to run and check the file. The same bytes
+ship inside the artifact at
+`/usr/share/doc/heic-image-converter/IT-ONE-PAGER.md` through the same
+`bundle.linux.appimage.files` map, so the page survives the email that carried
+it; `scripts/appimage/check.sh` asserts the bundled copy is byte-identical to
+`git show HEAD:IT-ONE-PAGER.md`. It is not one of the eight licence files, and
+that count is unchanged.
+
+The page's text rules are checked without an artifact:
+
+```bash
+scripts/verify-one-pager.sh
+scripts/verify-one-pager.sh --selftest
+```
+
+The first command fails closed, naming the rule, on a missing section heading or
+a ninth `##` section, a missing required phrase, a banned pattern (a digest, a
+versioned artifact filename, `sudo`, a sandbox-disabling instruction, a
+placeholder contact), a backticked repository path that does not exist, a fenced
+`sh` block `bash -n` rejects, or an `Alpha position:` line that does not match
+`THIRD-PARTY-NOTICES.md`; on success it prints
+`one-pager: 8 sections, <lines> lines, <words> words, <n> shell blocks`.
+`--selftest` needs no committed page and runs one passing fixture plus seven
+mutations. `scripts/ci.sh trust` runs the first command, so a drifted page fails
+the trust gate.
+
+The page and its check carry the same facts, which is the cost of the design: a
+change to a claim means editing `IT-ONE-PAGER.md` and
+`scripts/verify-one-pager.sh` together, and an `Alpha position:` change means
+editing `THIRD-PARTY-NOTICES.md` and the page together — the check compares them
+and fails on a mismatch.
+
 ### The one host prerequisite: fuse3
 
 The artifact cannot bundle FUSE. The AppImage runtime mounts its own squashfs

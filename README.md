@@ -50,6 +50,10 @@ accounts, no cloud, no telemetry.
 No release has been published yet: the release workflow is configured but has
 not been exercised end-to-end, so there are no downloadable builds.
 
+Handing this to IT? Start with [IT-ONE-PAGER.md](IT-ONE-PAGER.md) — one page for
+this department's IT staff covering what the app does, where it writes, the
+no-network proof, the licence position, and how to run and check the file.
+
 Build from source with `npm run tauri build` (see below); on Arch you can also
 wrap the result in a PKGBUILD.
 

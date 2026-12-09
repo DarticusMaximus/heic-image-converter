@@ -1202,6 +1202,53 @@ corresponding sources / relink means.
 
 ---
 
+## D31 — The IT one-pager ships inside the AppImage and states the licence position verbatim from the notices
+
+**Context.** The page this department's IT staff read before allowing the binary
+on staff machines has to answer five questions on its own: what the app does,
+where it writes, what was proven about the network, what the licence position
+is, and how to run and check the file. A page that lives only beside the
+AppImage dies with the email attachment and the covering note; a page that lives
+only inside the artifact is invisible to the reader who was handed a bare file.
+The licence position is the written decision D30 records in
+`THIRD-PARTY-NOTICES.md` §7 as the `Alpha position:` line, and a second copy of
+that sentence is a chance to soften or drift from what the PM actually accepted.
+
+**Decision.** `IT-ONE-PAGER.md` is delivered twice: as a file handed over beside
+the AppImage, and byte-identical inside it at
+`/usr/share/doc/heic-image-converter/IT-ONE-PAGER.md` through
+`bundle.linux.appimage.files`. The licence section copies the `Alpha position:`
+line byte-for-byte from the notices; `scripts/verify-one-pager.sh` compares the
+two files and fails naming the missing marker and the file, so a reworded
+acceptance cannot travel silently. That check runs in `scripts/ci.sh trust`, and
+`scripts/appimage/check.sh` additionally asserts the packaged copy is
+byte-identical to `git show HEAD:IT-ONE-PAGER.md`. The page is written for this
+department's IT staff, not for central IT and not for staff, because that is the
+scope the acceptance names; wider distribution reopens D30.
+
+**Cost.** One more bundled file — a ninth document under the doc directory,
+outside the eight-file licence set whose count stays unchanged — and two copies
+of every claim instead of one. The content check is a second copy of the page's
+facts, so a fact change means editing the page and the check together, and an
+`Alpha position:` change means editing `THIRD-PARTY-NOTICES.md` and the page
+together. A builder who edits only one of the two gets a failure from the trust
+gate.
+
+**Alternatives.** Ship the page only beside the artifact (rejected: nothing
+keeps the claim with the binary it describes); ship it only inside the artifact
+(rejected: the reader receives a file and a covering note, not an extraction
+exercise); let the page paraphrase the licence position (rejected: a paraphrase
+drifts from the decision it reports); write it for university central IT
+(rejected for this alpha: the in-writing acceptance is scoped to this
+department, and the page must not imply a clearance that does not exist).
+
+**Revisit if.** The acceptance's scope widens to central IT or beyond the
+university; `/usr/share/doc/heic-image-converter/` stops being the right place
+for the delivered documents; or the check starts asserting prose that has to
+change for a legitimate rebuild.
+
+---
+
 ## Open questions for the PM
 
 1. ~~Is metadata preservation a feature or a non-goal? (Affects D8 and the

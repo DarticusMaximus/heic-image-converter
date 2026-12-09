@@ -1340,7 +1340,9 @@ is recorded with its disposition. The owning stage is named for each; items 1,
    Evidence: `src-tauri/tauri.conf.json`, `src-tauri/src/production_csp.rs`,
    `scripts/appimage/check.sh`, `cargo tree -i ureq`,
    `cargo tree --target all -i reqwest`, and this run's build record. Owning
-   stage: 04 (closed by feature 05).
+   stage: 04 (closed by feature 05). Feature 06 delivered the IT one-pager,
+   `IT-ONE-PAGER.md`, bundled inside the artifact at
+   `/usr/share/doc/heic-image-converter/IT-ONE-PAGER.md`.
 
 6. **"HEIC output is standard-compliant" is narrower than the words imply.**
    M8 validated one file with one external decoder: `heif-info` read it as
