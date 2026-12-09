@@ -72,11 +72,11 @@ Alpha position: F01–F03 are accepted in writing by the product manager (Dartic
 
 That line is the product manager's written decision for this alpha;
 `THIRD-PARTY-NOTICES.md` §3–§4 and `docs/HEIC-SOURCE-REVIEW.md` §12 record the
-obligations and what the decision means. The acceptance covers this department's
-IT staff only: do not pass the file to other teams or outside the university. A
-wider audience — another department, university central IT, or any public release
-— needs the licence position revisited first. This is a risk decision, not a
-clearance; it does not claim the build is licence-compliant.
+obligations and what the decision means. Installing the app on machines used by
+this department's staff is inside this acceptance. Passing it to other teams,
+university central IT, or outside the university needs the licence position
+revisited first. This is a risk decision, not a clearance; it does not claim the
+build is licence-compliant.
 
 ## How to run it
 
