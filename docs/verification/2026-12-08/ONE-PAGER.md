@@ -1,24 +1,184 @@
-# The IT one-pager — measured disk footprint (feature 06, Task 3)
+# The IT one-pager — recorded run and evidence (feature 06, Task 9)
 
-**Status: draft.** This file carries Task 3 of feature 06 only: the measurement
-of what the packaged AppImage creates outside the folder it writes images into.
-It is **draft, completed in the recorded run** (Task 9 appends the page's
-content-check output, the bundled-file hash, the cold-read transcript, the
-recorded gates, and the five answers the reader produced). Nothing below is
-inferred: every value is copied from the scratch capture named under
-[Where the raw capture lives](#where-the-raw-capture-lives).
+Recorded run of feature 06's final task, on 2026-12-09, in
+`/home/darticus/Code/work/image-converter` against a clean tree at `HEAD`
+`ab681c7becd3e1af8184aa7b233f654fc97c70fa` ("Document the one-pager and record
+D31"); `git status --porcelain` printed nothing before the first command. Every
+gate below ran against that HEAD, the AppImage was rebuilt from it, and the
+page-command checks ran against that rebuilt artifact. This evidence file is
+committed after the run, so **the commit that carries this record is a separate
+later commit; the certified HEAD is `ab681c7`**.
 
-No product source, UI, settings, metadata, or IPC behavior was changed for this
-task. The only committed change is this file; the harness lives outside the
-repository.
+Earlier measurements in this file ran against earlier artifacts: the footprint
+was measured on the Task 3 artifact built at `3dca2ed` (SHA-256 `1030527e…`,
+84,953,592 bytes), and each cold-read round used the artifact rebuilt at that
+round's page commit. Those sections are labelled as earlier artifacts and kept
+as history. The final artifact built from `ab681c7` is
+`heic-image-converter-0.1.0-x86_64.AppImage`, 84,957,688 bytes, SHA-256
+`5cd441f154d5f59618cb30287110f9cf429355cbdbeda2e1d903cb1c97960a73`; the
+"Recorded run" section immediately below is the record of that artifact.
 
-## Certified inputs
+Values recorded by this run are copied from the scratch capture under
+`/tmp/opencode/f06-task9/` (outside the repository) or re-read from the tree;
+each earlier section names its own capture.
+
+No product source, UI, settings, metadata, or IPC behavior changed in this
+feature. The feature adds `IT-ONE-PAGER.md`, `scripts/verify-one-pager.sh`, the
+one `bundle.linux.appimage.files` map entry, `check_one_pager` in
+`scripts/appimage/check.sh`, the call to the content check from the trust gate,
+three doc pointers, one decision (D31), and this evidence.
+
+## Recorded run (Task 9, HEAD `ab681c7`)
+
+### The four gates
+
+All four ran in the certified tree with real exit statuses. Logs:
+`/tmp/opencode/f06-task9/gate-{trust,frontend,rust,package}.log`.
+
+**1. `scripts/ci.sh trust` — exit 0.** Verbatim closing lines:
+
+```
+heif-artifacts: verified 4 committed archives, 9 extracted libraries
+trust gate: heif-rs 26.10.3 locked from vendor/heif-rs (path package)
+==> IT one-pager content check
+one-pager: 8 sections, 130 lines, 936 words, 4 shell blocks
+trust gate: the one-pager matches its rules
+trust gate: PASS
+```
+
+**2. `scripts/ci.sh frontend` — exit 0.**
+
+```
+==> Frontend tests
+
+ RUN  v5.1.0 /home/darticus/Code/work/image-converter
+
+ Test Files  6 passed (6)
+      Tests  153 passed (153)
+
+==> Frontend build
+
+> heic-image-converter@0.1.0 build
+> tsc && vite build
+
+vite v8.3.8 building client environment for production...
+transforming...
+✓ 35 modules transformed.
+...
+✓ built in 107ms
+```
+
+**3. `scripts/ci.sh rust` — exit 0.**
+
+```
+==> Rust formatting
+==> Rust tests
+test result: ok. 304 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 308.39s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+```
+
+**4. `scripts/ci.sh package` — exit 0.** Workspace
+`/home/darticus/.cache/heic-package-f06-task9`, confirmed absent before the run.
+The gate rebuilt the AppImage from HEAD, checked it, ran the sealed clean-box
+conversion, the parser selftest, and the injected network control. Verbatim
+lines that carry the claim:
+
+```
+appimage: PASS (HEAD ab681c7becd3e1af8184aa7b233f654fc97c70fa, image heic-appimage-build:168a88cc61bd)
+==> AppImage artifact checks
+licences: 8 files, 372 rust + 5 npm
+one-pager: present, byte-identical to HEAD
+csp: production x2, dev x1 embedded, no dev origins
+check: glibc: 176 ELFs inspected, ceiling GLIBC_2.39, largest GLIBC_2.39
+check: PASS (artifact: /home/darticus/Code/work/image-converter/src-tauri/target/appimage/heic-image-converter-0.1.0-x86_64.AppImage)
+==> Clean-box launch
+clean: converted 3 fixtures to JPEGs in 2.3s after 1 ctrl+Return send(s); app shutdown: sigterm after 0.0s; strace: exited after 0.3s (strace wait status 127)
+network audit: PASS (af_inet=0 af_inet6=0 af_unix=46 af_netlink=10 execve=94 webkit_helpers=2 lines=4056)
+clean-run: PASS (network sealed: interface lo, probe unreachable; window "HEIC Image Converter" after 1.0s; 3 JPEGs in 2.3s; sources untouched; shutdown SIGTERM, exited in 0.0s; trace audited)
+==> Network audit parser selftest
+selftest: PASS
+==> Injected network control (must fail)
+package gate: injected run exit 1 (expected non-zero, after 3 outputs)
+network control: the injected call was detected
+package gate: PASS (artifact: src-tauri/target/appimage/heic-image-converter-0.1.0-x86_64.AppImage)
+```
+
+The clean-box summary listed `photo.jpg 975 bytes`, `rotated.jpg 1946 bytes`,
+and `mix-08-screenshot.jpg 40363 bytes`, all `ff-d8-ff`, with `sources
+unchanged` and the artifact SHA matching the table below. This run used the
+existing clean image `heic-appimage-clean:f49defd4eae3` (id
+`sha256:0b43a77363b00453de0694b6c672ca339051386696952c746876c55bba160975`) and
+the pinned base digest
+`sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391`.
+
+### The final artifact
+
+| Field | Value |
+|---|---|
+| HEAD built | `ab681c7becd3e1af8184aa7b233f654fc97c70fa` |
+| Path | `src-tauri/target/appimage/heic-image-converter-0.1.0-x86_64.AppImage` |
+| Size | 84,957,688 bytes (81.0 MiB) |
+| SHA-256 | `5cd441f154d5f59618cb30287110f9cf429355cbdbeda2e1d903cb1c97960a73` |
+| Sidecar | `heic-image-converter-0.1.0-x86_64.AppImage.sha256` carries the same digest |
+| Build image | `heic-appimage-build:168a88cc61bd` (`sha256:9412631c7272f883fcf720704c1d49e0d86506e89eec8b388dac5334cda3c828`) |
+| Build toolchain | rustc 1.100.1, cargo 1.100.1, node v22.23.5, npm 10.9.9, webkit2gtk-4.1 2.52.6, libclang-18 |
+| AppImage runtime | `https://github.com/AppImage/type2-runtime/commit/fedfad5` |
+| ELF | static-pie, x86-64, no `NEEDED` libraries |
+
+`scripts/appimage/check.sh` was run separately against this artifact, exit 0,
+and printed the same `one-pager: present, byte-identical to HEAD` and
+`licences: 8 files, 372 rust + 5 npm` lines plus `check: PASS`. Log:
+`/tmp/opencode/f06-task9/check-artifact.log`.
+
+### The bundled page against HEAD
+
+Extracted with `--appimage-extract` into
+`/tmp/opencode/f06-task9/hashcheck/`:
+
+```
+HEAD-hash: dc1ca22e5d249d3cbcb5d384594cb8ece9663c34029d36e9a80665e159b55d61  -
+pkg-hash:  dc1ca22e5d249d3cbcb5d384594cb8ece9663c34029d36e9a80665e159b55d61  squashfs-root/usr/share/doc/heic-image-converter/IT-ONE-PAGER.md
+cmp: identical
+```
+
+Commands: `git show HEAD:IT-ONE-PAGER.md | sha256sum`, and `sha256sum` plus
+`cmp` against
+`squashfs-root/usr/share/doc/heic-image-converter/IT-ONE-PAGER.md`. The bundled
+copy is 130 lines, and those two hashes are the pair: HEAD's page and the page
+inside the artifact are the same bytes.
+
+### The page commands on the final artifact
+
+Recorded in full under [Commands the page shows](#commands-the-page-shows-with-observed-results-feature-06-tasks-4-and-9);
+the summary is: `chmod +x` exit 0; `sha256sum -c` printed
+`heic-image-converter-0.1.0-x86_64.AppImage: OK`, exit 0;
+`--appimage-extract` exit 0; `ls squashfs-root/usr/share/doc/heic-image-converter/`
+printed `IT-ONE-PAGER.md`, `LICENSE`, `licenses`,
+`THIRD-PARTY-DEPENDENCIES.md`, `THIRD-PARTY-NOTICES.md`, exit 0; and both GUI
+launches, the plain one and `--appimage-extract-and-run`, opened the
+`"HEIC Image Converter"` window (id 2097155) inside
+`heic-appimage-clean:f49defd4eae3` with Xvfb `:99`, exit 0.
+
+### What this run did not re-run
+
+The cold-read rounds and the footprint measurement below are their own recorded
+runs against their own artifacts (Task 3 artifact `1030527e…`; round 1
+`822a1f23…`; round 2 `f46f977d…`). They are not re-executed here. What this run
+proves is that the page accepted by the PM is the page at `ab681c7` and that
+this artifact carries it byte for byte. The five answers and transcripts stay
+as recorded.
+
+## Certified inputs (Task 3 footprint measurement, earlier artifact)
+
+This table describes the Task 3 artifact the footprint was measured on, not the
+final artifact recorded above.
 
 | Item | Value |
 |---|---|
 | Repository | `/home/darticus/Code/work/image-converter` |
 | Tree | `3dca2ed215b774c4621686f00b44dafec77d91ac`, `git status --porcelain` empty before the run |
-| Artifact | `src-tauri/target/appimage/heic-image-converter-0.1.0-x86_64.AppImage` |
+| Artifact | `src-tauri/target/appimage/heic-image-converter-0.1.0-x86_64.AppImage` (Task 3 build) |
 | Artifact size | 84,953,592 bytes |
 | Artifact SHA-256 | `1030527eadeb0c430bd9a23092b52cea6b529170eb16328656f35a19d3eb8583` |
 | Delivered sidecar | `heic-image-converter-0.1.0-x86_64.AppImage.sha256` carries the same digest |
@@ -675,17 +835,161 @@ Scratch, outside the repository, deleted with the machine's temp space:
 /tmp/opencode/f06-task3/out/hsts-storage.sqlite
 ```
 
-## Commands the page shows, with observed results (feature 06, Task 4)
+## Commands the page shows, with observed results (feature 06, Tasks 4 and 9)
 
-Every command in `IT-ONE-PAGER.md` was run against the delivered artifact before
-the page was committed. There are four `sh` blocks and six command lines: the
-`chmod` and launch pair, the extract-and-run fallback, the `sha256sum` check, and
-the extract plus `ls` pair. `chmod +x`, `sha256sum -c`, `--appimage-extract`, and
-`ls` ran on the host; the two GUI launches ran inside the existing clean image
+Every command in `IT-ONE-PAGER.md` was run twice: first against the Task 4
+artifact (built at `3dca2ed`, before the one-pager was bundled), and again — the
+record that counts for this evidence — against the final artifact rebuilt from
+`ab681c7`. The final artifact's results come first; the earlier run is kept
+below, labelled, so the history stays visible.
+
+There are four `sh` blocks and six command lines: the `chmod` and launch pair,
+the extract-and-run fallback, the `sha256sum` check, and the extract plus `ls`
+pair. `chmod +x`, `sha256sum -c`, `--appimage-extract`, and `ls` run on the host;
+the two GUI launches run inside the existing clean image
 `heic-appimage-clean:f49defd4eae3` with Xvfb, the same mechanics
 `scripts/appimage/clean-run.sh` uses.
 
-### What was delivered and where it was staged
+### The final artifact (Task 9, HEAD `ab681c7`)
+
+The delivery directory is scratch, outside the repository:
+
+```
+/tmp/opencode/f06-task9/delivery/
+  heic-image-converter-0.1.0-x86_64.AppImage          84,957,688 bytes, mode 0644 -> 0755 after chmod
+  heic-image-converter-0.1.0-x86_64.AppImage.sha256   109 bytes
+  IT-ONE-PAGER.md                                     6,149 bytes
+  photos/photo.heic
+  photos/rotated.heic
+  photos/mix-08-screenshot.png
+```
+
+| Field | Value |
+|---|---|
+| Artifact SHA-256 | `5cd441f154d5f59618cb30287110f9cf429355cbdbeda2e1d903cb1c97960a73` |
+| Artifact build tree | `ab681c7becd3e1af8184aa7b233f654fc97c70fa` (this HEAD) |
+| Sidecar contents | `5cd441f1…60a73  heic-image-converter-0.1.0-x86_64.AppImage` |
+| Size | 84,957,688 bytes |
+| Bundled one-pager | present, SHA-256 `dc1ca22e5d249d3cbcb5d384594cb8ece9663c34029d36e9a80665e159b55d61` = `HEAD:IT-ONE-PAGER.md` |
+| Fixtures | `src-tauri/tests/fixtures/{photo.heic,rotated.heic,mix-08-screenshot.png}` |
+
+#### 1. Make it executable (host, for real, in the delivery directory)
+
+```sh
+chmod +x heic-image-converter-*.AppImage
+```
+
+Observed, exit 0:
+
+```
+chmod-exit=0
+-rwxr-xr-x 1 darticus darticus 84957688 Dec  9 12:58 heic-image-converter-0.1.0-x86_64.AppImage
+```
+
+#### 2. Launch it (clean image, FUSE)
+
+Page line `./heic-image-converter-*.AppImage`. Harness:
+`/tmp/opencode/f06-task9/run-gui.sh fuse` (scratch, never committed). It copies
+the delivery directory to `/home/tester/delivery`, starts Xvfb `:99`, launches
+the page's command from that directory, waits for an `xdotool` window, then
+stops the launch. Container command:
+
+```sh
+docker run --rm --name f06t9-gui-fuse \
+  --network none \
+  --user 1000:1000 \
+  --device /dev/fuse \
+  --cap-add SYS_ADMIN \
+  -e HOME=/home/tester \
+  -e XDG_RUNTIME_DIR=/run/user/1000 \
+  -e DISPLAY=:99 \
+  -v /tmp/opencode/f06-task9/delivery:/mnt/delivery:ro \
+  heic-appimage-clean:f49defd4eae3 bash -c '<inner script>'
+```
+
+Observed, exit 0:
+
+```
+gui: user: tester (uid=1000)
+gui: cwd: /home/tester/delivery
+gui: files:
+IT-ONE-PAGER.md
+heic-image-converter-0.1.0-x86_64.AppImage
+heic-image-converter-0.1.0-x86_64.AppImage.sha256
+photos
+gui: Xvfb :99 ready
+gui: launched: ./heic-image-converter-*.AppImage (launcher pid 22)
+gui: window: "HEIC Image Converter" (id 2097155)
+gui: launch command exited the window loop
+```
+
+The window is the result of the line as written, with no arguments, so its queue
+is empty and no conversion is claimed here. The conversion proof for this build
+is the package gate's clean run: 3 JPEGs in 2.3 s, sources unchanged.
+
+#### 3. Launch it (clean image, `--appimage-extract-and-run`)
+
+Page line `./heic-image-converter-*.AppImage --appimage-extract-and-run`, same
+harness with `extract-and-run` selected; the docker invocation is the same apart
+from the name (`f06t9-gui-extract-and-run`) and the launched command.
+
+Observed, exit 0:
+
+```
+gui: user: tester (uid=1000)
+gui: cwd: /home/tester/delivery
+gui: files:
+IT-ONE-PAGER.md
+heic-image-converter-0.1.0-x86_64.AppImage
+heic-image-converter-0.1.0-x86_64.AppImage.sha256
+photos
+gui: Xvfb :99 ready
+gui: launched: ./heic-image-converter-*.AppImage --appimage-extract-and-run (launcher pid 24)
+gui: window: "HEIC Image Converter" (id 2097155)
+gui: launch command exited the window loop
+```
+
+#### 4. Check the digest against the sidecar (host)
+
+```sh
+sha256sum -c heic-image-converter-*.AppImage.sha256
+```
+
+Observed, exit 0:
+
+```
+heic-image-converter-0.1.0-x86_64.AppImage: OK
+sha256sum-exit=0
+```
+
+#### 5. Unpack it and read the bundled documents (host)
+
+```sh
+./heic-image-converter-0.1.0-x86_64.AppImage --appimage-extract
+ls squashfs-root/usr/share/doc/heic-image-converter/
+```
+
+Run in the empty directory `/tmp/opencode/f06-task9/extract-final`. Observed,
+both exit 0:
+
+```
+extract-exit=0
+IT-ONE-PAGER.md
+LICENSE
+licenses
+THIRD-PARTY-DEPENDENCIES.md
+THIRD-PARTY-NOTICES.md
+ls-exit=0
+```
+
+### The earlier artifact (Task 4, superseded by the final run above)
+
+These results were recorded against the Task 3 artifact, which was built at
+`3dca2ed` before the one-pager existed; that artifact did not carry
+`IT-ONE-PAGER.md`. They are kept as the Task 4 record, not as evidence about the
+final artifact.
+
+#### What was delivered and where it was staged
 
 The delivery directory is scratch, outside the repository:
 
@@ -702,7 +1006,7 @@ It is the Task 3 artifact, unchanged:
 
 | Field | Value |
 |---|---|
-| Artifact SHA-256 | `1030527eadeb0c430bd9a23092b52cea6b529170eb16328656f35a19d3eb8583` |
+| Artifact SHA-256 (earlier artifact) | `1030527eadeb0c430bd9a23092b52cea6b529170eb16328656f35a19d3eb8583` |
 | Task 3's recorded SHA-256 | the same value (this file's "Certified inputs" table) |
 | Sidecar contents | `1030527e…8583  heic-image-converter-0.1.0-x86_64.AppImage` |
 | Artifact build tree | `3dca2ed215b774c4621686f00b44dafec77d91ac` (Task 3) |
@@ -712,10 +1016,11 @@ It is the Task 3 artifact, unchanged:
 The artifact was built at `3dca2ed`, before the one-pager existed, so the
 bundled document set it carries is the Task 3 set — `LICENSE`,
 `THIRD-PARTY-NOTICES.md`, `THIRD-PARTY-DEPENDENCIES.md`, and `licenses/` — and
-not yet `IT-ONE-PAGER.md`; feature 06 Task 5 adds that map entry. The page makes
-no claim that this page is inside this artifact.
+not yet `IT-ONE-PAGER.md`; feature 06 Task 5 adds that map entry. That earlier
+artifact predates the bundled page; the final artifact's bundled copy is
+verified above.
 
-### 1. Make it executable and run it
+#### 1. Make it executable and run it
 
 Page block 1, run on the host in the delivery directory:
 
@@ -770,7 +1075,7 @@ outputs; that is the correct behaviour for launching the app alone, and the page
 does not claim otherwise. The conversion itself is the Task 3 evidence in this
 file (`3 JPEGs valid after 2.3s`).
 
-### 2. The FUSE-absent fallback
+#### 2. The FUSE-absent fallback
 
 Page block 2, `./heic-image-converter-*.AppImage --appimage-extract-and-run`, run
 in the same container and harness with `extract-and-run` selected:
@@ -792,7 +1097,7 @@ gui: ctrl+Return sends: 3
 gui: launch command exited the window loop
 ```
 
-### 3. Check the digest against the sidecar
+#### 3. Check the digest against the sidecar
 
 Page block 3, run on the host in the delivery directory:
 
@@ -807,7 +1112,7 @@ heic-image-converter-0.1.0-x86_64.AppImage: OK
 sha256sum-exit=0
 ```
 
-### 4. Unpack it and read the bundled documents
+#### 4. Unpack it and read the bundled documents
 
 Page block 4, run on the host in an empty scratch directory
 (`/tmp/opencode/f06-task4/extract`):
@@ -828,9 +1133,9 @@ THIRD-PARTY-NOTICES.md
 ls-exit=0
 ```
 
-### The page's text checks
+#### The page's text checks at the Task 4 commit
 
-`scripts/verify-one-pager.sh` at the committed page:
+`scripts/verify-one-pager.sh` at the committed page as it stood then:
 
 ```
 one-pager: 8 sections, 126 lines, 870 words, 4 shell blocks
@@ -841,7 +1146,8 @@ Exit 0. `wc -l IT-ONE-PAGER.md` printed `126`; `grep -c '^## '` printed `8`;
 `Alpha position:` line in the page is byte-identical to the notices line: the
 checker's `grep -qxF` comparison passed, and a manual
 `grep -FxF "$(grep -m1 '^Alpha position:' THIRD-PARTY-NOTICES.md)" IT-ONE-PAGER.md`
-printed that whole line.
+printed that whole line. The page has since grown to 130 lines and 936 words
+through the two cold-read rounds; the current run is in "Recorded run" above.
 
 The page's `--selftest` (run to confirm the checker's own cases were intact
 before the page was checked) ended:
@@ -1156,11 +1462,16 @@ Ubuntu 24.04 container as uid 1000, Xvfb `:99`, `HOME=/home/tester`, the AppImag
 runtime with `/dev/fuse`, and `xdotool` as the mouse and keyboard. The desktop
 was driven over a `docker exec` wrapper; the screenshots were read as PNGs.
 
+Each round ran against the AppImage rebuilt at that round's page commit. Those
+artifacts are that round's builds, not the final artifact (`5cd441f1…`); the
+rounds certified the page, and the final artifact carries the accepted page
+byte for byte (the hash pair in "Recorded run" above).
+
 ### Round 1
 
 Delivery: `IT-ONE-PAGER.md`, `heic-image-converter-0.1.0-x86_64.AppImage`
-(SHA-256 `822a1f23…`), its `.sha256`, `photos/` with `photo.heic`,
-`rotated.heic`, `mix-08-screenshot.png`.
+(SHA-256 `822a1f23…`, that round's build), its `.sha256`, `photos/` with
+`photo.heic`, `rotated.heic`, `mix-08-screenshot.png`.
 
 Commands the reader ran, in order:
 
@@ -1238,7 +1549,8 @@ in "Cold-read round 1 findings" above.
 ### Round 2
 
 Delivery: the page at `a7249e3`, the AppImage rebuilt at that page (SHA-256
-`f46f977d…`), its `.sha256`, and `photos/` with the same three fixtures.
+`f46f977d…`, that round's build), its `.sha256`, and `photos/` with the same
+three fixtures.
 
 Commands the reader ran, in order:
 
@@ -1326,3 +1638,19 @@ bus-less container's `zenity` chooser, its failed "Show results" and its
 second-launch behaviour; the network capture and `HEIC-SOURCE-REVIEW.md` §12 not
 being shipped; and the licence-scope question the PM has now answered. The full
 table is in "Cold-read round 2 findings" above.
+
+## What this feature did not change
+
+No product source, UI, settings, metadata, or IPC behavior changed in feature 06.
+The diff is the page, the content check, the single
+`bundle.linux.appimage.files` map entry in `src-tauri/tauri.conf.json`,
+`check_one_pager` in `scripts/appimage/check.sh`, the trust-gate call in
+`scripts/ci.sh`, the README/BUILD/BEHAVIOR pointers, decision D31 in
+`docs/DECISIONS.md`, and these verification records. The `licences: 8 files`
+assertion and its eight-file list are unchanged; the one-pager is not a licence
+file and is checked separately. The deb/rpm bundles are untouched — Linux
+delivery is the AppImage.
+
+The page is written for university central IT, not staff. The network claim is
+the artifact's own, on Linux, and nothing wider. The licence position is the
+product manager's written risk decision, not a compliance clearance.
