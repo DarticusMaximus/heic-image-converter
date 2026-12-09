@@ -8,7 +8,7 @@
 # names the rule, so a drifted page is a named failure rather than a diff to
 # read. scripts/ci.sh trust is expected to call it.
 #
-# Usage: scripts/verify-one-pager.sh [--source <path>]
+# Usage: scripts/verify-one-pager.sh [--source <path>] [--notices <path>]
 #        scripts/verify-one-pager.sh --selftest
 #
 # Exit: 0 when every rule passes, 1 on the first failed rule, 2 on a usage
@@ -21,10 +21,11 @@
 #   3. every required phrase present as literal plain text
 #   4. no banned pattern: a 64-hex digest, a versioned artifact filename,
 #      `sudo`, a sandbox-disabling instruction, or a placeholder `Contact:`
-#
-# Assertions 5–8 (backticked paths, fenced `sh` blocks, the notices' `Alpha
-# position:` line, and the success summary) belong to a later task; they slot
-# into check_content below, in the same order.
+#   5. every relative repository path cited in backticks exists on disk
+#   6. every fenced `sh` block passes `bash -n`
+#   7. the notices file carries exactly one `Alpha position:` line, and the
+#      page carries that line whole
+#   8. on success, print the summary line
 
 set -euo pipefail
 
@@ -64,21 +65,27 @@ REQUIRED_PHRASES=(
 
 usage() {
   cat <<'EOF'
-Usage: scripts/verify-one-pager.sh [--source <path>]
+Usage: scripts/verify-one-pager.sh [--source <path>] [--notices <path>]
        scripts/verify-one-pager.sh --selftest
 
 Check the IT one-pager's text rules: line cap, the eight headings, the required
-phrases, and the banned patterns (a 64-hex digest, a versioned artifact
-filename, sudo, a sandbox-disabling instruction, a placeholder Contact:).
+phrases, the banned patterns (a 64-hex digest, a versioned artifact filename,
+sudo, a sandbox-disabling instruction, a placeholder Contact:), backticked
+repository paths, fenced `sh` blocks, and the notices' `Alpha position:` line.
 
-  --source <path>  Check this file instead of IT-ONE-PAGER.md at the repository
-                   root. The default is resolved from this script's location,
-                   not the caller's working directory
-  --selftest       Write a minimal page that satisfies the rules in a temp
-                   directory, prove it passes, then prove four mutations fail
-                   by rule name: a removed heading, a ninth `## ` section, a
-                   removed required phrase, and an added `sudo` line
-  -h, --help       Show this help and exit
+  --source <path>   Check this file instead of IT-ONE-PAGER.md at the repository
+                    root. The default is resolved from this script's location,
+                    not the caller's working directory
+  --notices <path>  Read the `Alpha position:` line from this file instead of
+                    THIRD-PARTY-NOTICES.md at the repository root
+  --selftest        Write a minimal page and notices file that satisfy the rules
+                    in a temp directory, prove the pair passes, then prove seven
+                    mutations fail by rule name: a removed heading, a ninth
+                    `## ` section, a removed required phrase, an added `sudo`
+                    line, a page one line over the cap, a missing or mismatched
+                    `Alpha position:` line, and a backticked path that does not
+                    exist
+  -h, --help        Show this help and exit
 
 The check reads committed text only; it needs no artifact and no network.
 Exit 0 passes, 1 fails a rule naming it, 2 is a usage error.
@@ -140,7 +147,7 @@ assert_contact_not_placeholder() {
       value = $0
       sub(/.*Contact:[[:space:]]*/, "", value)
       lower = tolower(value)
-      if (lower ~ /tbd/ || lower ~ /todo/ || lower ~ /example/ || value ~ /<[^>]*>/) {
+      if (value == "" || value ~ /^</ || lower ~ /tbd/ || lower ~ /todo/ || lower ~ /example/) {
         bad = 1
       }
     }
@@ -153,9 +160,12 @@ assert_contact_not_placeholder() {
 assert_banned_patterns() {
   local file=$1 label=$2
 
-  # 64 hex characters in any case, with an optional space between each byte pair.
-  local digest_re='([0-9a-fA-F]{2} ?){32}'
-  if grep -qE -- "$digest_re" "$file"; then
+  # 64 hex characters in any case, with any run of whitespace between byte
+  # pairs — two spaces, tabs, and a line break included.
+  local digest_re='([0-9a-fA-F]{2}[[:space:]]*){32}'
+  local flattened
+  flattened="$(tr '\n' ' ' <"$file")"
+  if grep -qE -- "$digest_re" <<<"$flattened"; then
     fail "banned pattern" "$label contains a 64-hex digest; refer to the .sha256 file that came with the build instead"
   fi
 
@@ -165,7 +175,7 @@ assert_banned_patterns() {
   fi
 
   local sudo_re='(^|[^[:alnum:]_])sudo([^[:alnum:]_]|$)'
-  if grep -qE -- "$sudo_re" "$file"; then
+  if grep -qiE -- "$sudo_re" "$file"; then
     fail "banned pattern" "$label contains a sudo invocation; the app needs no admin rights"
   fi
 
@@ -180,19 +190,113 @@ assert_banned_patterns() {
   assert_contact_not_placeholder "$file" "$label"
 }
 
-check_content() {
+check_backticked_paths() {
+  local file=$1 label=$2 token path
+
+  while IFS= read -r token; do
+    path=${token%%[[:space:]]*}
+    case "$path" in
+      docs/* | scripts/* | src-tauri/*)
+        if [[ ! -e "$repo_root/$path" ]]; then
+          fail "repository path" "$label cites '$path' in backticks, but $repo_root/$path does not exist"
+        fi
+        ;;
+    esac
+  done < <(grep -oE '`[^`]+`' "$file" | sed 's/^`//; s/`$//' || true)
+}
+
+SHELL_BLOCK_COUNT=0
+
+check_shell_blocks() {
   local file=$1 label=$2
+  local tmp start block count=0 detail
+
+  tmp="$(mktemp -d "${TMPDIR:-/tmp}/verify-one-pager.XXXXXX")"
+
+  while IFS=$'\t' read -r start block; do
+    [[ -z "$start" ]] && continue
+    count=$((count + 1))
+    if ! bash -n "$block" >/dev/null 2>&1; then
+      detail="$(bash -n "$block" 2>&1 | head -n 1)"
+      rm -rf -- "$tmp"
+      fail "shell block" "$label has a fenced sh block starting at line $start that bash -n cannot parse${detail:+: $detail}"
+    fi
+  done < <(awk -v outdir="$tmp" '
+    /^```/ {
+      if (inblock) {
+        if (lang == "sh") {
+          close(blockpath)
+          printf "%d\t%s\n", start, blockpath
+        }
+        inblock = 0
+        lang = ""
+        blockpath = ""
+        next
+      }
+      inblock = 1
+      start = NR
+      lang = $0
+      sub(/^```/, "", lang)
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", lang)
+      if (lang == "sh") {
+        blockpath = outdir "/block-" NR ".sh"
+      }
+      next
+    }
+    {
+      if (inblock && lang == "sh") {
+        print $0 > blockpath
+      }
+    }
+  ' "$file")
+
+  rm -rf -- "$tmp"
+  SHELL_BLOCK_COUNT=$count
+}
+
+check_alpha_position() {
+  local file=$1 label=$2 notices=$3 notices_label=$4
+  local count line
+
+  if [[ ! -e "$notices" ]]; then
+    fail "alpha position" "notices file $notices_label ($notices) does not exist"
+  fi
+  if [[ ! -f "$notices" ]]; then
+    fail "alpha position" "notices file $notices_label ($notices) is not a regular file"
+  fi
+
+  count="$(grep -c '^Alpha position:' "$notices" || true)"
+  count="${count:-0}"
+
+  if [[ "$count" -eq 0 ]]; then
+    fail "alpha position" "no line beginning 'Alpha position:' in $notices_label ($notices)"
+  fi
+  if [[ "$count" -gt 1 ]]; then
+    fail "alpha position" "$count lines beginning 'Alpha position:' in $notices_label ($notices); exactly one is required"
+  fi
+
+  line="$(grep -m1 '^Alpha position:' "$notices")"
+  if ! grep -qxF -- "$line" "$file"; then
+    fail "alpha position" "the 'Alpha position:' line from $notices_label ($notices) does not appear verbatim in $label"
+  fi
+}
+
+check_content() {
+  local file=$1 label=$2 notices=$3 notices_label=$4
+  local lines words
 
   assert_source_present "$file" "$label"
   assert_headings "$file" "$label"
   assert_required_phrases "$file" "$label"
   assert_banned_patterns "$file" "$label"
+  check_backticked_paths "$file" "$label"
+  check_shell_blocks "$file" "$label"
+  check_alpha_position "$file" "$label" "$notices" "$notices_label"
 
-  # Assertions 5–8 land here in Task 2, in spec order:
-  #   check_backticked_paths "$file" "$label"
-  #   check_shell_blocks "$file" "$label"
-  #   check_alpha_position "$file" "$label" "$notices"
-  #   printf 'one-pager: 8 sections, %s lines, %s words, %s shell blocks\n' ...
+  lines="$(awk 'END { print NR }' "$file")"
+  words="$(wc -w <"$file" | tr -d '[:space:]')"
+  printf 'one-pager: %s sections, %s lines, %s words, %s shell blocks\n' \
+    "${#REQUIRED_HEADINGS[@]}" "$lines" "$words" "$SHELL_BLOCK_COUNT"
 }
 
 run_selftest() (
@@ -234,6 +338,8 @@ conversion; the full capture is in docs/verification/2026-12-08/NETWORK.md.
 The application is GPL-3.0-or-later, and the notice set travels inside the file
 under /usr/share/doc/heic-image-converter/.
 
+Alpha position: fixture alpha line, copied verbatim from the notices file.
+
 ## How to run it
 
 Make it executable and run it; no admin password is needed. The fallback when
@@ -243,10 +349,28 @@ FUSE is absent is --appimage-extract-and-run on x86-64 Linux with glibc 2.39.
 
 Compare the file's sha256sum with the .sha256 file that came with it.
 
+```sh
+sha256sum --version
+```
+
 ## What this build does not promise
 
 Linux only, no installer, and no auto-update.
 PAGE
+
+  cat >"$dir/notices.md" <<'NOTICES'
+Fixture third-party notices.
+
+Alpha position: fixture alpha line, copied verbatim from the notices file.
+
+That line is the fixture's licence position.
+NOTICES
+
+  cat >"$dir/notices-no-marker.md" <<'NOTICES'
+Fixture third-party notices with no position marker.
+
+The position line is missing on purpose.
+NOTICES
 
   awk '$0 != "## Licences"' "$dir/page.md" >"$dir/removed-heading.md"
   {
@@ -259,15 +383,33 @@ PAGE
     printf '\nRun it: sudo ./heic-image-converter.AppImage\n'
   } >"$dir/added-sudo.md"
 
+  local base_lines pad
+  base_lines="$(awk 'END { print NR }' "$dir/page.md")"
+  {
+    cat "$dir/page.md"
+    for ((pad = base_lines; pad < MAX_LINES + 1; pad++)); do
+      printf 'Filler line %d.\n' "$pad"
+    done
+  } >"$dir/over-cap.md"
+
+  sed 's/copied verbatim from/copied word-for-word from/' \
+    "$dir/page.md" >"$dir/wrong-position.md"
+
+  {
+    cat "$dir/page.md"
+    printf '\nThis page cites `docs/this-path-does-not-exist.md` for detail.\n'
+  } >"$dir/missing-path.md"
+
   local cases=0
 
-  run_case() {
-    local name=$1 expect=$2 file=$3
-    local output status=0 rule="" observed
+  observed_for() {
+    local file=$1 notices=$2
+    local -n observed_ref=$3 raw_ref=$4
+    local status=0 rule=""
 
-    output="$(check_content "$file" "selftest fixture" 2>&1)" || status=$?
+    raw_ref="$(check_content "$file" "selftest fixture" "$notices" "$notices" 2>&1)" || status=$?
     if [[ "$status" -eq 0 ]]; then
-      observed="pass"
+      observed_ref="pass"
     else
       rule="$(awk '
         /^one-pager: / {
@@ -277,17 +419,42 @@ PAGE
           print line
           exit
         }
-      ' <<<"$output")"
-      observed="fail(rule=${rule:-unknown})"
+      ' <<<"$raw_ref")"
+      observed_ref="fail(rule=${rule:-unknown})"
     fi
+  }
+
+  run_case() {
+    local name=$1 expect=$2 file=$3
+    local observed raw
+
+    observed_for "$file" "$dir/notices.md" observed raw
 
     cases=$((cases + 1))
     if [[ "$observed" != "$expect" ]]; then
-      printf '%s\n' "$output" >&2
+      printf '%s\n' "$raw" >&2
       printf 'selftest: %s expected %s, observed %s\n' "$name" "$expect" "$observed" >&2
       exit 1
     fi
     printf 'selftest: %s expect=%s observed=%s\n' "$name" "$expect" "$observed"
+  }
+
+  run_licence_case() {
+    local expect='fail(rule=alpha position)'
+    local observed_a raw_a observed_b raw_b
+
+    observed_for "$dir/page.md" "$dir/notices-no-marker.md" observed_a raw_a
+    observed_for "$dir/wrong-position.md" "$dir/notices.md" observed_b raw_b
+
+    cases=$((cases + 1))
+    if [[ "$observed_a" != "$expect" || "$observed_b" != "$expect" ]]; then
+      printf '%s\n%s\n' "$raw_a" "$raw_b" >&2
+      printf 'selftest: alpha-position expected %s for both a notices file without the marker and a page whose line differs; observed %s and %s\n' \
+        "$expect" "$observed_a" "$observed_b" >&2
+      exit 1
+    fi
+    printf 'selftest: alpha-position expect=%s observed=%s (notices without marker; page line differs from notices)\n' \
+      "$expect" "$expect"
   }
 
   run_case fixture pass "$dir/page.md"
@@ -295,12 +462,16 @@ PAGE
   run_case ninth-section 'fail(rule=headings)' "$dir/ninth-section.md"
   run_case removed-phrase 'fail(rule=required phrase)' "$dir/removed-phrase.md"
   run_case added-sudo 'fail(rule=banned pattern)' "$dir/added-sudo.md"
+  run_case over-cap 'fail(rule=line cap)' "$dir/over-cap.md"
+  run_licence_case
+  run_case missing-path 'fail(rule=repository path)' "$dir/missing-path.md"
 
   printf 'selftest: %s cases passed\n' "$cases"
   echo "selftest: PASS"
 )
 
 source_path=""
+notices_path=""
 selftest_requested=0
 
 while [[ "$#" -gt 0 ]]; do
@@ -323,6 +494,24 @@ while [[ "$#" -gt 0 ]]; do
       fi
       shift
       ;;
+    --notices)
+      if [[ "$#" -lt 2 || -z "$2" ]]; then
+        printf 'one-pager: --notices needs a path\n' >&2
+        usage >&2
+        exit 2
+      fi
+      notices_path=$2
+      shift 2
+      ;;
+    --notices=*)
+      notices_path=${1#--notices=}
+      if [[ -z "$notices_path" ]]; then
+        printf 'one-pager: --notices needs a path\n' >&2
+        usage >&2
+        exit 2
+      fi
+      shift
+      ;;
     --selftest)
       selftest_requested=1
       shift
@@ -340,8 +529,8 @@ while [[ "$#" -gt 0 ]]; do
 done
 
 if [[ "$selftest_requested" -eq 1 ]]; then
-  if [[ -n "$source_path" ]]; then
-    printf 'one-pager: --selftest takes no --source; it writes its own fixture\n' >&2
+  if [[ -n "$source_path" || -n "$notices_path" ]]; then
+    printf 'one-pager: --selftest takes no --source or --notices; it writes its own fixtures\n' >&2
     usage >&2
     exit 2
   fi
@@ -356,4 +545,11 @@ else
   source_label="$source_path"
 fi
 
-check_content "$source_path" "$source_label"
+if [[ -z "$notices_path" ]]; then
+  notices_label="THIRD-PARTY-NOTICES.md"
+  notices_path="$repo_root/$notices_label"
+else
+  notices_label="$notices_path"
+fi
+
+check_content "$source_path" "$source_label" "$notices_path" "$notices_label"
