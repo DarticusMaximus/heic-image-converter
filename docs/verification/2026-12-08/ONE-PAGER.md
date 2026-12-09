@@ -934,3 +934,157 @@ one-pager: 8 sections, 130 lines, 934 words, 4 shell blocks
 `Alpha position:` line still matches `THIRD-PARTY-NOTICES.md` byte for byte
 (`grep -FxF "$(grep '^Alpha position:' THIRD-PARTY-NOTICES.md)" IT-ONE-PAGER.md`
 printed the line).
+
+## Cold-read round 2 findings
+
+A second cold read used a fresh subagent, the same delivery shape — the page, the
+AppImage, its `.sha256`, and a `photos/` folder — in a stripped container
+(`hic-coldread2`) with no session bus. It found two factual inaccuracies: one
+sentence overstated what a file held, and one paragraph understated what the
+fallback creates. Both are fixed in `IT-ONE-PAGER.md` at the commit that carries
+this section. The page is still 130 lines.
+
+### 1. `recently-used.xbel` was described as if it listed paths
+
+The page called the file "an XML list of paths opened". The file in this check is
+218 bytes and holds no entries at all: an XBEL header and an empty `<xbel>`
+element.
+
+Observed in the round-2 container:
+
+```sh
+wc -c /home/tester/.local/share/recently-used.xbel
+grep -o '<bookmark' /home/tester/.local/share/recently-used.xbel | wc -l
+cat /home/tester/.local/share/recently-used.xbel
+```
+
+```
+218 /home/tester/.local/share/recently-used.xbel
+0
+<?xml version="1.0" encoding="UTF-8"?>
+<xbel version="1.0"
+      xmlns:bookmark="http://www.freedesktop.org/standards/desktop-bookmarks"
+      xmlns:mime="http://www.freedesktop.org/standards/shared-mime-info"
+></xbel>
+```
+
+**Page change:** the sentence now reads "The file chooser, not the conversion,
+may also write `~/.local/share/recently-used.xbel`, an XML file that can list
+recently opened paths (it held no entries in this check) and never contains image
+data; it may also create an empty `~/.config/gtk-4.0/` directory. Another desktop
+may differ." The path and type are right, the observation replaces the assumption,
+and the no-image-data claim is kept.
+
+### 2. The fallback's footprint was incomplete
+
+The page described only `/tmp/.mount_*`, the read-only FUSE mount the runtime
+makes and removes. `--appimage-extract-and-run` does not mount anything: it
+unpacks the payload into a content-named directory under `/tmp` and runs from
+there. In this check that was
+`/tmp/appimage_extracted_fdbd3ff3aef7643f8dbf28133a10b2f9`.
+
+Observed while running, and after the app process was stopped:
+
+```sh
+ls -lad /tmp/appimage_extracted_*
+```
+
+```
+while running:
+drwx------ 1 tester tester 238 Dec  9 17:37 /tmp/appimage_extracted_fdbd3ff3aef7643f8dbf28133a10b2f9
+after TERM to the app process (the runtime exited 127):
+drwx------ 1 tester tester 238 Dec  9 17:37 /tmp/appimage_extracted_fdbd3ff3aef7643f8dbf28133a10b2f9
+```
+
+The runtime at the pinned commit (`fedfad5`, `src/runtime/runtime.c`) forks the
+app, waits for it, and then calls `rm_recursive` on the extracted directory unless
+`NO_CLEANUP` is set. The directory was still present after the app process exited
+here, so this record does **not** claim removal on a normal exit — that was not
+verified. The page says only what was observed.
+
+**Page change:** the ephemeral paragraph now reads "The
+`--appimage-extract-and-run` fallback instead unpacks a temporary copy under
+`/tmp/appimage_extracted_*` while it runs, and that copy may remain if the process
+is killed." The fallback sentence in `## How to run it` carries the same fact:
+"If FUSE is missing, use the runtime's fallback, which unpacks a temporary copy
+under `/tmp/appimage_extracted_*` while it runs:". The `/tmp/.mount_*` sentence
+and its removal on exit are unchanged, and the 2-byte dconf stub sentence is
+unchanged apart from being joined to the same paragraph.
+
+### Environment limits and open questions, not page edits
+
+Four findings from the round are properties of the stripped container or open
+questions for the PM. None of them changed the page.
+
+**a. The file chooser was the external `zenity` program.** The container has no
+session bus, so the chooser could not go through the desktop portal. `zenity`
+4.0.1-1build3 is installed in that image at `/usr/bin/zenity`, and a defunct
+`zenity` process was in the container's process table. A real desktop with a
+portal and a session bus routes the chooser through the portal, and the files it
+leaves behind can differ. The page hedges the `gtk-4.0` directory with "another
+desktop may differ". This is not a prerequisite claim and the page does not say a
+recipient needs zenity.
+
+**b. No session bus: no "Show results", and no second-launch handoff.** With no
+`/run/user/1000/bus`, the app could not open the output folder for the reader, and
+a second launch started a second process instead of handing its files to the
+running window — two app processes were visible (pids 1586 and 2384). The stage-03
+single-instance handoff remains the certified behaviour on a real desktop; this
+container cannot exercise it. The page's "a second launch hands its files to the
+running window" is unchanged and still carries the Wayland caveat.
+
+**c. The network capture and `docs/HEIC-SOURCE-REVIEW.md` §12 are not shipped
+inside the AppImage.** An IT reader can read only the page's summary of them and
+must ask the team for the files. The page says this of the network record; it
+names `HEIC-SOURCE-REVIEW.md` §12 as the record of the obligations without saying
+that file is not shipped either. Recorded here rather than changed on the page.
+
+**d. Open PM question: does installing the app on departmental staff machines
+count as "passing it on"?** The `Alpha position:` line accepts the alpha for "this
+department's IT staff", and the licence paragraph says not to pass the file to
+other teams or outside the university. The PM has not said whether installing the
+app on staff machines inside the department is covered or is a wider audience.
+The page is unchanged pending that answer.
+
+### What moved to stay under the cap
+
+The two fixes added three lines: two in the ephemeral paragraph for the
+fallback's unpacked copy and one for the same fact in `## How to run it`. Three
+were reclaimed by merging and tightening prose with no fact dropped:
+
+- the three "the app also writes X; it contains Y, not your images" sentences
+  became one sentence naming the font cache, the shader cache, and the webview
+  data directory, closing "None of these contains your images." (7 lines to 5,
+  which paid for both new ephemeral lines);
+- in `## How to check it yourself`, "The `.sha256` file that came with the build
+  carries the digest; from the folder holding both files" became "The `.sha256`
+  file that came with it holds the digest; from that folder" (2 lines to 1, which
+  paid for the new line in `## How to run it`);
+- smaller rewraps with no line change: "That line is the product manager's
+  written decision for this alpha." joined the following sentence with a
+  semicolon; "The method and its output are recorded" became "The method and
+  output are recorded"; the settings sentence's "and a missing or corrupt file"
+  became "; a missing or corrupt file"; and "The network proof and the method
+  that produced it are in the project source tree, not in the AppImage" became
+  "The network proof and method are in the project source tree, not in the
+  AppImage".
+
+No required phrase, the `Alpha position:` line, the `Contact:` line, the eight
+headings, or the audience changed.
+
+### The page after the fix
+
+```sh
+scripts/verify-one-pager.sh
+```
+
+Observed, exit 0:
+
+```
+one-pager: 8 sections, 130 lines, 944 words, 4 shell blocks
+```
+
+`wc -l IT-ONE-PAGER.md` printed `130`; `grep -c '^## '` printed `8`; the
+`Alpha position:` line still matches `THIRD-PARTY-NOTICES.md` byte for byte —
+`grep -FxF "$(grep '^Alpha position:' THIRD-PARTY-NOTICES.md)" IT-ONE-PAGER.md`
+printed the line and exited 0.

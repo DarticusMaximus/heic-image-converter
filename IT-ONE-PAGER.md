@@ -30,32 +30,32 @@ default, mirroring the dropped folder structure. Originals are not modified,
 moved, or deleted. Settings live in
 `${XDG_CONFIG_HOME:-~/.config}/io.darticus.heicconverter/settings.json` as
 pretty-printed JSON with five keys (`format`, `quality`, `maxDimension`,
-`outputDir`, `overwrite`); you can inspect, edit, or delete it, and a missing or
+`outputDir`, `overwrite`); you can inspect, edit, or delete it; a missing or
 corrupt file restores the defaults.
 
-The app also writes a font cache under `~/.cache/fontconfig`; it contains the
-system's text-measurement cache, not your images. It also writes a graphics-driver
-shader cache under `~/.cache/mesa_shader_cache`; the directory name follows the
-graphics driver on the machine, and it contains compiled rendering code, not your
-images. It also writes its embedded window's data under
-`~/.local/share/io.darticus.heicconverter`; it contains cache salts, an empty
-security-policy database, and no page data, not your images.
+The app also writes a font cache under `~/.cache/fontconfig` (text-measurement
+cache), a graphics-driver shader cache under `~/.cache/mesa_shader_cache` (its
+name follows the driver; compiled rendering code), and its embedded window's data
+under `~/.local/share/io.darticus.heicconverter` (cache salts, an empty
+security-policy database, no page data). None of these contains your images.
 
-The file chooser, not the conversion, also writes
-`~/.local/share/recently-used.xbel` (an XML list of paths opened, no image data)
-and creates an empty `~/.config/gtk-4.0/` directory on the desktop used for this
-check; another desktop may differ.
+The file chooser, not the conversion, may also write
+`~/.local/share/recently-used.xbel`, an XML file that can list recently opened
+paths (it held no entries in this check) and never contains image data; it may
+also create an empty `~/.config/gtk-4.0/` directory. Another desktop may differ.
 
 While it runs, the AppImage mounts itself read-only under `/tmp/.mount_*` and
-removes the mount when it exits. The window toolkit also writes a 2-byte stub in
-`$XDG_RUNTIME_DIR/dconf/`. Neither survives the session.
+removes the mount when it exits. The `--appimage-extract-and-run` fallback
+instead unpacks a temporary copy under `/tmp/appimage_extracted_*` while it runs,
+and that copy may remain if the process is killed. The window toolkit also writes
+a 2-byte stub in `$XDG_RUNTIME_DIR/dconf/`, which does not survive the session.
 
 ## The network claim
 
 The app has no upload path, no accounts, no telemetry, no updater, and no network
 call at runtime. That was proven by a full conversion of this build inside a
 container with no network interface, with the whole process tree traced: zero
-`AF_INET` and zero `AF_INET6` sockets were opened. The method and its output are
+`AF_INET` and zero `AF_INET6` sockets were opened. The method and output are
 recorded in `docs/verification/2026-12-08/NETWORK.md`, a file in the project's
 source tree that is not shipped inside the AppImage; the team can send it. That
 capture certifies the artifact it names, on Linux — not a different build or
@@ -70,7 +70,7 @@ copied verbatim from the notices:
 
 Alpha position: F01–F03 are accepted in writing by the product manager (Darticus, 2026-12-08) for this internal alpha, handed only to this department's IT staff inside the university; all three obligations remain open and gate any public release.
 
-That line is the product manager's written decision for this alpha.
+That line is the product manager's written decision for this alpha;
 `THIRD-PARTY-NOTICES.md` §3–§4 and `docs/HEIC-SOURCE-REVIEW.md` §12 record the
 obligations and what the decision means. The acceptance covers this department's
 IT staff only: do not pass the file to other teams or outside the university. A
@@ -88,7 +88,8 @@ chmod +x heic-image-converter-*.AppImage
 ```
 
 Double-clicking the file also works where the desktop allows it. If FUSE is
-missing, use the runtime's fallback:
+missing, use the runtime's fallback, which unpacks a temporary copy under
+`/tmp/appimage_extracted_*` while it runs:
 
 ```sh
 ./heic-image-converter-*.AppImage --appimage-extract-and-run
@@ -102,8 +103,7 @@ the file and the settings directory. The prerequisite is x86-64 Linux with glibc
 
 ## How to check it yourself
 
-The `.sha256` file that came with the build carries the digest; from the folder
-holding both files:
+The `.sha256` file that came with it holds the digest; from that folder:
 
 ```sh
 sha256sum -c heic-image-converter-*.AppImage.sha256
@@ -116,8 +116,8 @@ The same file can be unpacked and its documents read:
 ls squashfs-root/usr/share/doc/heic-image-converter/
 ```
 
-The network proof and the method that produced it are in the project source tree,
-not in the AppImage; the team can send them.
+The network proof and method are in the project source tree, not in the AppImage;
+the team can send them.
 
 ## What this build does not promise
 
