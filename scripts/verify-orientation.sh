@@ -38,7 +38,8 @@
 #     matrix in CI, which involves no decoder at all.
 #
 # Usage: scripts/verify-orientation.sh
-# Exit: 0 when all 13 checks pass, 1 on the first mismatch or a tool problem.
+# Exit: 0 only when all 13 checks pass; 1 on the first mismatch, a tool problem,
+# or a short run.
 
 set -euo pipefail
 
@@ -239,3 +240,8 @@ check_ten_bit_heic deep10-rotated.heic
 # --- Summary --------------------------------------------------------------
 
 printf 'summary: %d of %d checks passed\n' "$passed" "$TOTAL_CHECKS"
+
+if [ "$passed" -ne "$TOTAL_CHECKS" ]; then
+  printf 'error: %d of %d checks passed\n' "$passed" "$TOTAL_CHECKS" >&2
+  exit 1
+fi

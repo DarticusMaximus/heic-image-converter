@@ -29,8 +29,8 @@ export function DropZone({
       </p>
       <div className="dropzone-actions">
         <button
-          className="btn primary"
-          data-primary="true"
+          className={busy ? "btn" : "btn primary"}
+          data-primary={busy ? undefined : "true"}
           onClick={onPickFiles}
           disabled={busy}
           title={busy ? "Wait for the files to finish reading" : undefined}

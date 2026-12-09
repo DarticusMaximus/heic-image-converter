@@ -1,5 +1,6 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
+import * as api from "./api";
 import {
   DEFAULT_SETTINGS,
   LEGACY_SETTINGS_KEY,
@@ -7,12 +8,16 @@ import {
   MIN_MAX_DIMENSION,
   bootstrapSettings,
   createQueuedSaver,
+  defaultSettingsIO,
   parseSettings,
   resolveInitialSettings,
+  saveSettings,
   serializeSettings,
 } from "./settings";
 import type { SettingsIO } from "./settings";
 import type { Settings } from "./types";
+
+vi.mock("./api");
 
 describe("settings", () => {
   let stored: string | null = null;
@@ -442,5 +447,25 @@ describe("bootstrap and migration", () => {
     await expect(save(first)).resolves.toBeUndefined();
     await expect(save(second)).resolves.toBeUndefined();
     expect(calls).toEqual([serializeSettings(first), serializeSettings(second)]);
+  });
+});
+
+describe("settings storage", () => {
+  it("stays_silent_when_storage_rejects_writes", async () => {
+    vi.mocked(api.saveSettingsFile).mockRejectedValueOnce(new Error("disk full"));
+
+    await expect(saveSettings({ ...DEFAULT_SETTINGS, format: "png" })).resolves.toBeUndefined();
+  });
+
+  it("default_settings_io_tolerates_a_throwing_local_storage", () => {
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => {
+      throw new Error("local storage is unavailable");
+    });
+    vi.spyOn(Storage.prototype, "removeItem").mockImplementation(() => {
+      throw new Error("local storage is unavailable");
+    });
+
+    expect(defaultSettingsIO.readLegacy()).toBe(null);
+    expect(() => defaultSettingsIO.removeLegacy()).not.toThrow();
   });
 });

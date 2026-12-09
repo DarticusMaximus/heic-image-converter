@@ -253,7 +253,12 @@ export function SettingsRail({
                 {progress?.completed ?? 0} / {progress?.total ?? fileCount}
               </span>
             </div>
-            <button className="btn ghost" onClick={onCancel} disabled={cancelling} ref={cancelRef}>
+            <button
+              className="btn ghost"
+              onClick={cancelling ? undefined : onCancel}
+              aria-disabled={cancelling ? "true" : undefined}
+              ref={cancelRef}
+            >
               Cancel
             </button>
           </div>

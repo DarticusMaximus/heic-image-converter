@@ -2660,6 +2660,42 @@ fn readme_table_is_current() {
     );
 }
 
+/// The README's licensing prose must agree with the manifest and each fixture's
+/// provenance. The forbidden phrase is matched after collapsing ASCII whitespace,
+/// so a line-wrapped reintroduction cannot pass a plain `contains`.
+#[test]
+fn fixture_licensing_matches_the_manifest_and_readme() {
+    let manifest = load_manifest();
+
+    for fixture in &manifest.fixtures {
+        assert_eq!(
+            fixture.provenance.license, "GPL-3.0-or-later",
+            "{}: provenance.license must be GPL-3.0-or-later",
+            fixture.file
+        );
+    }
+
+    let path = readme_path();
+    let readme = std::fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("could not read {}: {err}", path.display()));
+
+    assert!(
+        readme.contains("GPL-3.0-or-later"),
+        "{}: the README must state that fixtures are licensed GPL-3.0-or-later",
+        path.display()
+    );
+
+    let collapsed = readme
+        .split_ascii_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(
+        !collapsed.contains("carries no redistribution obligation"),
+        "{}: the README must not claim the corpus carries no redistribution obligation",
+        path.display()
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Ignored updater
 // ---------------------------------------------------------------------------

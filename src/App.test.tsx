@@ -248,7 +248,10 @@ describe("staff path", () => {
 
     expect(api.cancelConversion).toHaveBeenCalledTimes(1);
     expect(screen.getByText("Cancelling…")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Cancel" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
 
     await act(async () => {
       convertDeferred().resolve(
@@ -263,6 +266,39 @@ describe("staff path", () => {
     const secondRow = document.querySelector<HTMLElement>(`[data-path="${SECOND}"]`);
     expect(secondRow).not.toBeNull();
     expect(within(secondRow!).getByText("Skipped")).toBeInTheDocument();
+  });
+
+  it("cancelling_keeps_focus_on_cancel_and_a_rejected_cancel_restores_it", async () => {
+    const { user, api, open, convertDeferred } = renderStaffApp();
+    open.mockResolvedValue([FIRST]);
+
+    const stopping = deferred<void>();
+    vi.mocked(api.cancelConversion).mockImplementation(() => stopping.promise);
+
+    await user.click(screen.getByRole("button", { name: "Choose images" }));
+    await screen.findByText("a.heic");
+
+    await user.click(screen.getByRole("button", { name: "Convert 1 image" }));
+
+    const cancelButton = await screen.findByRole("button", { name: "Cancel" });
+    await user.click(cancelButton);
+
+    expect(screen.getByText("Cancelling…")).toBeInTheDocument();
+    expect(cancelButton).not.toBeDisabled();
+    expect(cancelButton).toHaveAttribute("aria-disabled", "true");
+    expect(cancelButton).toHaveFocus();
+
+    await act(async () => {
+      stopping.reject(new Error("the conversion could not be stopped"));
+    });
+
+    expect(cancelButton).not.toHaveAttribute("aria-disabled");
+    expect(cancelButton).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
+
+    await act(async () => {
+      convertDeferred().resolve(conversion([converted(FIRST, FIRST_OUTPUT)]));
+    });
   });
 
   it("a_row_cannot_be_removed_and_the_queue_controls_are_disabled_while_converting", async () => {
@@ -956,6 +992,35 @@ describe("staff path", () => {
     await screen.findByText("a.heic");
     expect(screen.queryByRole("button", { name: "Choose images" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Choose folder" })).not.toBeInTheDocument();
+  });
+
+  it("empty_while_reading_marks_no_disabled_primary", async () => {
+    const { user, api, open } = renderStaffApp();
+    open.mockResolvedValue([FIRST]);
+
+    await user.click(screen.getByRole("button", { name: "Choose images" }));
+    await screen.findByText("a.heic");
+
+    const scan = deferred<ScanResult>();
+    vi.mocked(api.scanPaths).mockReturnValue(scan.promise);
+    open.mockResolvedValue([SECOND]);
+
+    await user.click(screen.getByRole("button", { name: "Add images" }));
+    await screen.findByText(/Reading folder/);
+
+    await user.click(screen.getByRole("button", { name: "Remove from list" }));
+
+    const choose = await screen.findByRole("button", { name: "Choose images" });
+    expect(choose).toBeDisabled();
+    expect(choose).not.toHaveAttribute("data-primary", "true");
+
+    for (const primary of primaries()) {
+      expect(primary).toBeEnabled();
+    }
+
+    await act(async () => {
+      scan.resolve(scanResult([SECOND]));
+    });
   });
 
   it("a_failed_settings_load_is_not_overwritten_on_mount_but_later_changes_save", async () => {

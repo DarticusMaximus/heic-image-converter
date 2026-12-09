@@ -9,6 +9,9 @@ use tauri::Manager;
 /// File name of the settings document inside the app config directory.
 pub(crate) const SETTINGS_FILE: &str = "settings.json";
 
+/// Largest settings document accepted on read or save.
+pub(crate) const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
+
 /// How many differently named temps we are willing to try when the preferred
 /// `<pid>` name is occupied. A recycled PID leaves at most one stale file per
 /// crash, so a handful of attempts covers any realistic config directory while
@@ -64,9 +67,25 @@ pub(crate) fn settings_path<R: tauri::Runtime>(
         .map_err(|err| err.to_string())
 }
 
-/// Reads the settings text, or `None` when the file does not exist yet. Any
-/// other I/O error is returned so the caller can decide what to do.
+/// Reads the settings text, or `None` when the file does not exist yet. A file
+/// longer than `MAX_SETTINGS_BYTES` is rejected from its metadata, before the
+/// body is read. Any other I/O error is returned so the caller can decide what
+/// to do.
 pub(crate) fn read_settings(path: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::metadata(path) {
+        Ok(metadata) if metadata.len() > MAX_SETTINGS_BYTES => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "settings file is {} bytes, over the {MAX_SETTINGS_BYTES} byte cap",
+                    metadata.len()
+                ),
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    }
     match std::fs::read_to_string(path) {
         Ok(contents) => Ok(Some(contents)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -76,7 +95,8 @@ pub(crate) fn read_settings(path: &Path) -> std::io::Result<Option<String>> {
 
 /// Publishes `contents` atomically: a per-process temp file in the same
 /// directory is renamed over the target, so a reader sees the old file or the
-/// whole new one, never a half-written document.
+/// whole new one, never a half-written document. A document longer than
+/// `MAX_SETTINGS_BYTES` is refused before the directory is created.
 ///
 /// The temp is created exclusively; if this process's preferred name is already
 /// taken (a stale temp from a recycled PID, or a concurrent save) we try the
@@ -85,6 +105,13 @@ pub(crate) fn read_settings(path: &Path) -> std::io::Result<Option<String>> {
 /// failure paths — after `rename` it no longer exists, and a failed write or
 /// rename cleans up explicitly.
 pub(crate) fn write_settings(path: &Path, contents: &str) -> std::io::Result<()> {
+    let len = contents.len() as u64;
+    if len > MAX_SETTINGS_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("settings document is {len} bytes, over the {MAX_SETTINGS_BYTES} byte cap"),
+        ));
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -134,6 +161,19 @@ mod tests {
     }
 
     #[test]
+    fn read_rejects_a_settings_file_over_the_size_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(SETTINGS_FILE);
+        std::fs::write(&path, "x".repeat(MAX_SETTINGS_BYTES as usize + 1)).expect("seed oversized");
+
+        let err = read_settings(&path).expect_err("oversized read");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        std::fs::write(&path, "x".repeat(MAX_SETTINGS_BYTES as usize)).expect("seed at cap");
+        assert!(read_settings(&path).expect("at-cap read").is_some());
+    }
+
+    #[test]
     fn save_creates_the_config_directory() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("nested").join("config").join(SETTINGS_FILE);
@@ -141,6 +181,20 @@ mod tests {
         write_settings(&path, "stored").expect("write");
 
         assert_eq!(std::fs::read_to_string(&path).expect("read back"), "stored");
+    }
+
+    #[test]
+    fn save_rejects_settings_over_the_size_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(SETTINGS_FILE);
+
+        let oversized = "x".repeat(MAX_SETTINGS_BYTES as usize + 1);
+        assert!(write_settings(&path, &oversized).is_err());
+        assert!(!path.exists(), "oversized save created a file");
+
+        let at_cap = "x".repeat(MAX_SETTINGS_BYTES as usize);
+        write_settings(&path, &at_cap).expect("at-cap write");
+        assert!(path.exists(), "at-cap save created no file");
     }
 
     #[test]
