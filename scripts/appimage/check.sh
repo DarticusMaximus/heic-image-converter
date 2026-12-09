@@ -31,13 +31,14 @@ Usage: scripts/appimage/check.sh <path-to-AppImage>
 
 Check a built AppImage against the packaging contract: file type, runtime
 version, desktop entry, icon, bundled program, host library floor, size,
-filename version, the bundled licence set, and the embedded content-security
-policies.
+filename version, the bundled licence set, the bundled one-pager, and the
+embedded content-security policies.
 
-  --dir <root>  Run the desktop-entry, licence, and embedded-policy assertions
-                against a tree already extracted with --appimage-extract (the
-                directory that holds usr/share/doc/heic-image-converter, usually
-                squashfs-root). No extraction and no artifact identity checks.
+  --dir <root>  Run the desktop-entry, licence, one-pager, and embedded-policy
+                assertions against a tree already extracted with
+                --appimage-extract (the directory that holds
+                usr/share/doc/heic-image-converter, usually squashfs-root). No
+                extraction and no artifact identity checks.
   --csp <file>  Run only the embedded-policy assertion against the named file,
                 normally an extracted usr/bin/heic-image-converter. No artifact
                 identity checks and no extraction.
@@ -233,6 +234,28 @@ check_notices() {
 
   echo "check: notices: $notice_doc_dir has ${#notice_files[@]} files; sha256sum -c licenses/SHA256SUMS passed"
   echo "licences: ${#notice_files[@]} files, $rust rust + $npm npm"
+}
+
+check_one_pager() {
+  local root=$1
+  local pkg="$root/$notice_doc_dir/IT-ONE-PAGER.md"
+  local committed actual
+
+  [[ -e "$pkg" ]] || die "check: one-pager: missing IT-ONE-PAGER.md at $notice_doc_dir/IT-ONE-PAGER.md"
+  [[ ! -L "$pkg" ]] || die "check: one-pager: IT-ONE-PAGER.md is a symlink; the artifact must carry a regular file"
+  [[ -f "$pkg" ]] || die "check: one-pager: IT-ONE-PAGER.md is not a regular file"
+  [[ -s "$pkg" ]] || die "check: one-pager: IT-ONE-PAGER.md is empty"
+
+  command -v git >/dev/null 2>&1 \
+    || die "check: one-pager: git is required to compare the packaged file against HEAD"
+  if ! committed="$(git -C "$repo_root" show "HEAD:IT-ONE-PAGER.md" | sha256sum | awk '{ print $1 }')"; then
+    die "check: one-pager: IT-ONE-PAGER.md is not committed at HEAD; the artifact claim must tie to committed bytes"
+  fi
+  actual="$(sha256sum -- "$pkg" | awk '{ print $1 }')"
+  [[ "$actual" == "$committed" ]] \
+    || die "check: one-pager: IT-ONE-PAGER.md is $actual; HEAD has $committed"
+
+  echo "one-pager: present, byte-identical to HEAD"
 }
 
 csp_policy() {
@@ -455,6 +478,7 @@ check_artifact() {
 
   check_desktop "$root"
   check_notices "$root"
+  check_one_pager "$root"
   check_csp "$root/usr/bin/heic-image-converter"
 
   check_glibc_tree "$root" "$work"
@@ -471,6 +495,7 @@ check_extracted() {
 
   check_desktop "$root"
   check_notices "$root"
+  check_one_pager "$root"
   check_csp "$root/usr/bin/heic-image-converter"
   echo "check: PASS (--dir: $root)"
 }
