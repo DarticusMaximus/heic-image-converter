@@ -26,19 +26,25 @@ usage() {
   cat <<'EOF'
 Usage: scripts/appimage/check.sh <path-to-AppImage>
        scripts/appimage/check.sh --dir <extracted-root>
+       scripts/appimage/check.sh --csp <file>
        scripts/appimage/check.sh --selftest
 
 Check a built AppImage against the packaging contract: file type, runtime
 version, desktop entry, icon, bundled program, host library floor, size,
-filename version, and the bundled licence set.
+filename version, the bundled licence set, and the embedded content-security
+policies.
 
-  --dir <root>  Run the desktop-entry and licence assertions against a tree
-                already extracted with --appimage-extract (the directory that
-                holds usr/share/doc/heic-image-converter, usually
+  --dir <root>  Run the desktop-entry, licence, and embedded-policy assertions
+                against a tree already extracted with --appimage-extract (the
+                directory that holds usr/share/doc/heic-image-converter, usually
                 squashfs-root). No extraction and no artifact identity checks.
+  --csp <file>  Run only the embedded-policy assertion against the named file,
+                normally an extracted usr/bin/heic-image-converter. No artifact
+                identity checks and no extraction.
   --selftest    Exercise the glibc sweep over the committed readelf captures in
-                scripts/appimage/tests/, and the licence checks against the
-                committed HEAD documents and four mutations.
+                scripts/appimage/tests/, the licence checks against the committed
+                HEAD documents and four mutations, and the policy check against a
+                dev-only file and a production-plus-dev file.
 EOF
 }
 
@@ -114,6 +120,7 @@ selftest() {
   fi
   echo "selftest: numeric order GLIBC_2.4 < GLIBC_2.39"
   selftest_notices
+  selftest_csp
   echo "selftest: PASS"
 }
 
@@ -226,6 +233,58 @@ check_notices() {
 
   echo "check: notices: $notice_doc_dir has ${#notice_files[@]} files; sha256sum -c licenses/SHA256SUMS passed"
   echo "licences: ${#notice_files[@]} files, $rust rust + $npm npm"
+}
+
+csp_policy() {
+  local key=$1 json match
+  json="$(git -C "$repo_root" show HEAD:src-tauri/tauri.conf.json | tr -d '\n')" \
+    || die "check: csp: cannot read src-tauri/tauri.conf.json from HEAD"
+  match="$(grep -oE "\"$key\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" <<<"$json" | head -n 1 || true)"
+  [[ -n "$match" ]] || die "check: csp: no \"$key\" string in src-tauri/tauri.conf.json at HEAD"
+  match="${match#*:}"
+  match="${match#"${match%%[![:space:]]*}"}"
+  match="${match#\"}"
+  match="${match%\"}"
+  printf '%s' "$match"
+}
+
+csp_count() {
+  local needle=$1 binary=$2
+  LC_ALL=C grep -aoF -- "$needle" "$binary" | wc -l | awk '{ print $1 }' || true
+}
+
+check_csp() {
+  local binary=$1
+  local prod dev want count_prod count_dev
+
+  [[ -e "$binary" ]] || die "check: csp: missing file: $binary"
+  [[ ! -L "$binary" ]] || die "check: csp: $binary is a symlink, not the file the check names"
+  [[ -f "$binary" ]] || die "check: csp: not a regular file: $binary"
+  [[ -r "$binary" ]] || die "check: csp: not readable: $binary"
+
+  prod="$(csp_policy csp)"
+  dev="$(csp_policy devCsp)"
+
+  case "$prod" in
+    *localhost:1420*) die "check: csp: the production policy names localhost:1420: $prod" ;;
+  esac
+  case "$prod" in
+    *ws:*) die "check: csp: the production policy names a ws: origin: $prod" ;;
+  esac
+
+  case "$dev" in
+    "$prod"*) want=2 ;;
+    *) want=1 ;;
+  esac
+
+  count_prod="$(csp_count "$prod" "$binary")"
+  count_dev="$(csp_count "$dev" "$binary")"
+
+  [[ "$count_dev" -eq 1 ]] \
+    || die "check: csp: dev policy count in $binary is $count_dev; wanted 1"
+  [[ "$count_prod" -eq "$want" ]] \
+    || die "check: csp: production policy count in $binary is $count_prod; wanted $want"
+  echo "csp: production x$count_prod, dev x$count_dev embedded, no dev origins"
 }
 
 check_desktop() {
@@ -396,6 +455,7 @@ check_artifact() {
 
   check_desktop "$root"
   check_notices "$root"
+  check_csp "$root/usr/bin/heic-image-converter"
 
   check_glibc_tree "$root" "$work"
   echo "check: PASS (artifact: $artifact_abs)"
@@ -411,6 +471,7 @@ check_extracted() {
 
   check_desktop "$root"
   check_notices "$root"
+  check_csp "$root/usr/bin/heic-image-converter"
   echo "check: PASS (--dir: $root)"
 }
 
@@ -478,11 +539,52 @@ selftest_notices() {
   echo "selftest: notices: all 4 mutations rejected"
 }
 
+selftest_csp() {
+  command -v git >/dev/null 2>&1 || die "selftest: git is required to read HEAD:src-tauri/tauri.conf.json"
+  local prod dev work out status
+  local prev_tmp="$check_tmp"
+  prod="$(csp_policy csp)"
+  dev="$(csp_policy devCsp)"
+
+  work="$(mktemp -d "${TMPDIR:-/tmp}/heic-csp.XXXXXX")"
+  check_tmp="$work"
+
+  printf '%s' "$dev" > "$work/dev-only.bin"
+  status=0
+  out="$(check_csp "$work/dev-only.bin" 2>&1)" || status=$?
+  if [[ "$status" -eq 0 ]]; then
+    die "selftest: csp: the dev-only file was accepted; a stale artifact must fail"
+  fi
+  case "$out" in
+    *"is 1; wanted 2"*) ;;
+    *) die "selftest: csp: the dev-only file failed without naming the count: $out" ;;
+  esac
+  echo "selftest: csp: rejected the dev-only policy as stale (production count 1, wanted 2)"
+
+  printf '%s%s' "$prod" "$dev" > "$work/prod-then-dev.bin"
+  status=0
+  out="$(check_csp "$work/prod-then-dev.bin" 2>&1)" || status=$?
+  if [[ "$status" -ne 0 ]]; then
+    printf '%s\n' "$out" >&2
+    die "selftest: csp: the production-plus-dev file was rejected"
+  fi
+  grep -qx 'csp: production x2, dev x1 embedded, no dev origins' <<<"$out" \
+    || die "selftest: csp: the accepted file did not print the csp line: $out"
+  echo "selftest: csp: accepted the production-plus-dev file (production x2, dev x1)"
+
+  rm -rf -- "$work"
+  check_tmp="$prev_tmp"
+}
+
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   case "${1-}" in
     --dir)
       [[ "$#" -eq 2 ]] || die "check: --dir takes exactly one extracted-root path"
       check_extracted "$2"
+      ;;
+    --csp)
+      [[ "$#" -eq 2 ]] || die "check: --csp takes exactly one file path"
+      check_csp "$2"
       ;;
     --selftest)
       [[ "$#" -eq 1 ]] || die "selftest: takes no other arguments"
