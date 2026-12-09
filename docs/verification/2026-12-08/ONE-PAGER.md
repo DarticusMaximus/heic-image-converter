@@ -1145,3 +1145,184 @@ The sentence this acceptance added to `## Licences` is: "Installing the app on
 machines used by this department's staff is inside this acceptance. Passing it
 to other teams, university central IT, or outside the university needs the
 licence position revisited first."
+
+## Cold-read transcripts and five answers (rounds 1 and 2)
+
+Both rounds used a fresh subagent that did not write the page, given only the
+delivered folder, the AppImage, its `.sha256`, and a `photos/` folder of the
+three fixtures. The reader had no repository access and no instruction beyond
+following the page. Each round ran on a fresh headless desktop — a clean
+Ubuntu 24.04 container as uid 1000, Xvfb `:99`, `HOME=/home/tester`, the AppImage
+runtime with `/dev/fuse`, and `xdotool` as the mouse and keyboard. The desktop
+was driven over a `docker exec` wrapper; the screenshots were read as PNGs.
+
+### Round 1
+
+Delivery: `IT-ONE-PAGER.md`, `heic-image-converter-0.1.0-x86_64.AppImage`
+(SHA-256 `822a1f23…`), its `.sha256`, `photos/` with `photo.heic`,
+`rotated.heic`, `mix-08-screenshot.png`.
+
+Commands the reader ran, in order:
+
+```text
+ls -la <delivery>; ls photos/
+cat heic-image-converter-0.1.0-x86_64.AppImage.sha256
+file heic-image-converter-0.1.0-x86_64.AppImage
+chmod +x heic-image-converter-0.1.0-x86_64.AppImage
+sha256sum -c heic-image-converter-0.1.0-x86_64.AppImage.sha256
+ls ~/.config ~/.cache ~/.local/share; find /home/tester -maxdepth 4
+ls -d /tmp/.mount_*; uname -a; ldd --version
+./heic-image-converter-0.1.0-x86_64.AppImage --appimage-extract
+ls squashfs-root/usr/share/doc/heic-image-converter/
+md5sum IT-ONE-PAGER.md squashfs-root/usr/share/doc/heic-image-converter/IT-ONE-PAGER.md
+grep "GNU GENERAL PUBLIC LICENSE" squashfs-root/usr/share/doc/heic-image-converter/LICENSE
+find . -iname "*NETWORK*" -o -path "*verification*"
+python3 (presence and byte comparison of the Alpha position line in both files)
+./heic-image-converter-0.1.0-x86_64.AppImage
+xdotool search --name "HEIC Image Converter"; xdotool getwindowgeometry
+xdotool click "Choose folder"; ps -ef --forest (shows zenity --file-selection)
+xdotool windowraise; xdotool mousemove ... click 1 (Home -> delivery -> photos -> OK)
+xdotool mousemove ... click 1 ("Convert 3 Images")
+ls -la photos/; file photos/*.jpg
+find ~ -newer ~/.marker; ls -l ~/.config/io.darticus.heicconverter ~/.local/share/io.darticus.heicconverter
+cat /proc/net/tcp /proc/net/tcp6 /proc/net/udp /proc/net/udp6
+ls /proc/<app-pid>/fd | grep socket
+xdotool windowclose <window-id>; mount | grep mount_
+```
+
+Observed: the checksum printed `OK`; the window appeared at 1100×780 showing the
+empty state (`Choose images`, `Choose folder`, the "Offline" badge); choosing the
+folder listed 3 images; the conversion banner read "3 images converted — 42.3 KB
+written · from 7.2 KB"; the outputs were `photo.jpg` 975 B, `rotated.jpg` 1946 B,
+`mix-08-screenshot.jpg` 40363 B, all `ffd8ff`, next to the originals, whose bytes
+and mtimes were unchanged. `~/.config/io.darticus.heicconverter/settings.json`
+held the five keys; the fontconfig, mesa and WebKit paths and the 2-byte
+`dconf/user` appeared; the `/tmp/.mount_*` directory was present while the app ran
+and gone after it exited; `/proc/net/tcp{,6}` and `udp{,6}` held no sockets and
+every socket descriptor was AF_UNIX. The bundled and delivered one-pager were
+identical, and the `Alpha position:` line matched byte-for-byte.
+
+The reader's five answers:
+
+1. It is an offline desktop program that converts HEIC/HEIF photos (and reads
+   JPEG, PNG, WebP, TIFF, BMP, GIF) into JPEG, PNG, or HEIC, for single files or a
+   whole folder recursively, entirely on the machine, with no server, upload, or
+   account.
+2. By default it writes next to the originals (or into a chosen folder), leaves
+   the originals untouched, and stores its five settings in
+   `~/.config/io.darticus.heicconverter/settings.json` plus caches and toolkit
+   scaffolding (fontconfig, mesa shader cache, an empty WebKit store, a 2-byte
+   dconf stub, and the temporary `/tmp/.mount_*` mount).
+3. The page claims a full conversion of this build inside a no-network container
+   with the whole process tree traced, zero `AF_INET`/`AF_INET6` sockets; its
+   limit is that it certifies only that artifact on Linux, and the cited proof
+   file was not supplied, so the reader could not reproduce the trace.
+4. GPL-3.0-or-later because x265 is statically linked; the PM accepted F01–F03 in
+   writing for this internal alpha; the file may be handed to this department's
+   IT staff inside the university and no further, because a wider audience needs
+   the licence position revisited.
+5. Make it executable and run it (or the extract-and-run fallback), choose
+   images/folder, pick a format, press Convert; check it with `sha256sum -c` and
+   read the bundled documents after `--appimage-extract`.
+
+Stalls and page edits. The reader completed the conversion and answered all five,
+but guessed or stalled on three points, each fixed in the page before round 2:
+(a) the network proof is a repository file, not shipped with the artifact — the
+page now says so and that the team can send it; (b) the output-location control
+read as ambiguous — the page now names it as the settings-rail control set to
+"Next to the originals"; (c) the file chooser left `~/.local/share/recently-used.xbel`
+and an empty `~/.config/gtk-4.0/`, which the page did not list — both are now
+named as chooser files, not conversion output. The round's full findings table is
+in "Cold-read round 1 findings" above.
+
+### Round 2
+
+Delivery: the page at `a7249e3`, the AppImage rebuilt at that page (SHA-256
+`f46f977d…`), its `.sha256`, and `photos/` with the same three fixtures.
+
+Commands the reader ran, in order:
+
+```text
+ls -la <delivery>
+sha256sum -c heic-image-converter-*.AppImage.sha256
+ldd --version | head -1; ls -l /dev/fuse; command -v fusermount3; echo $XDG_RUNTIME_DIR; xdpyinfo | head -3
+find . -maxdepth 4 -printf "%y %p\n" | sort
+nohup ./heic-image-converter-0.1.0-x86_64.AppImage >/tmp/app.log 2>&1 &
+pgrep -af zenity; ps -ef --forest | grep heic
+xdotool mousemove ... click 1 (Home -> delivery -> photos -> OK)
+xdotool mousemove ... click 1 ("Convert 3 Images")
+ls -la ~/delivery/photos; file photos/*.jpg; magick identify photos/*.jpg
+find ~ -maxdepth 5 -printf "%y %p\n" | sort; du -sh ~/.cache/* ~/.local/share/*
+cat ~/.config/io.darticus.heicconverter/settings.json
+sqlite3 ~/.local/share/io.darticus.heicconverter/hsts-storage.sqlite ".schema" ".tables"
+kill <app-pid>; mount | grep mount_
+cat /proc/<app-pid>/net/{tcp,tcp6,udp,udp6}; lsof -p <app-pid> | grep -E "IPv4|IPv6|TCP|UDP"
+ip -o addr
+strace -f -e trace=network -o /tmp/net2.trace ./heic-image-converter-*.AppImage --appimage-extract-and-run
+grep -c AF_INET /tmp/net2.trace; grep -o "socket(AF_[A-Z]*" /tmp/net2.trace | sort | uniq -c
+xdotool ... click 1 (second Convert; collision check)
+xdotool ... click 1 ("Show results")
+./heic-image-converter-*.AppImage --appimage-extract; ls squashfs-root/usr/share/doc/heic-image-converter/
+sha256sum -c squashfs-root/usr/share/doc/heic-image-converter/licenses/SHA256SUMS
+find . -path "*verification*"
+strings squashfs-root/usr/bin/heic-image-converter | grep -E "x265|vcpkg"
+echo "this is not json {{{" > ~/.config/io.darticus.heicconverter/settings.json; restart
+XDG_CONFIG_HOME=/tmp/xdgtest ./heic-image-converter-*.AppImage
+mkdir -p photos/nested/deeper; cp photo.heic photos/nested/deeper/photo-copy.heic; Add folder; Convert
+click HEIC; Convert (HEIC output)
+second launch of the AppImage
+```
+
+Observed: the checksum printed `OK`; glibc 2.39, `/dev/fuse` and `fusermount3`
+present; the empty state was as documented; the chooser spawned
+`zenity --file-selection --directory --multiple`; the conversion wrote the same
+three JPEGs (40363, 975, 1946 bytes) next to untouched originals; a second run
+produced `photo (1).jpg` and the other `(1)` names without touching the
+originals; the nested `photo-copy.heic` was found and converted beside its
+source; HEIC output produced valid `.heic` files and `settings.json` changed to
+`"format":"heic"`; a corrupt settings file was rewritten with the five defaults;
+`XDG_CONFIG_HOME` was honoured; the mount was gone after exit; the fallback run
+left `/tmp/appimage_extracted_*` while running and after the process was killed;
+`strace` over a 9-image conversion recorded only AF_UNIX and AF_NETLINK sockets
+(the two `AF_INET` text matches were netlink route dumps, not sockets); "Show
+results" failed with `Failed to connect to address unix:path=/run/user/1000/bus`
+because the container has no session bus; a second launch started a second
+process and window in that bus-less box; the bundled licence set verified with
+`sha256sum -c`, the delivered and bundled one-pagers matched, and the
+`Alpha position:` line matched byte-for-byte.
+
+The reader's five answers:
+
+1. It batch-converts HEIC/HEIF (and reads JPEG, PNG, WebP, TIFF, BMP, GIF) to
+   JPEG, PNG, or HEIC on the machine; the run turned the three fixtures into
+   valid JPEGs and later into valid HEICs, with no account and no upload.
+2. Outputs land next to the originals (or in a chosen folder) with structure
+   mirrored and originals untouched; it writes the five-key settings file, the
+   fontconfig and mesa caches, the WebKit data directory with an empty HSTS
+   database, an empty `recently-used.xbel`, an empty `~/.config/gtk-4.0/`, the
+   2-byte dconf stub, and the temporary mount (or the unpacked fallback copy).
+3. The page claims the full-conversion trace with zero `AF_INET`/`AF_INET6`
+   sockets; the capture is not in the package, so it certifies only the named
+   artifact on Linux, and the reader's own strace (in a container that did have
+   a network interface) saw only AF_UNIX/AF_NETLINK, which supports but does not
+   reproduce the no-interface proof.
+4. GPL-3.0-or-later because x265 is statically linked; F01–F03 are accepted in
+   writing for this alpha; the file may be used within this department and
+   passed to its IT staff, while other teams, central IT, and anything outside
+   the university need the licence position revisited; it is a risk decision,
+   not a compliance clearance.
+5. `chmod +x` and run (or `--appimage-extract-and-run` if FUSE is missing), choose
+   a folder, pick a format, press Convert; check with `sha256sum -c` and read the
+   documents after `--appimage-extract`.
+
+Stalls and page edits. The reader completed the task and answered all five.
+Two page inaccuracies were fixed after this round: (a) the `recently-used.xbel`
+sentence said it was "a list of paths opened" while the file held no entries —
+the page now says it can list recently opened paths and held none in this check;
+(b) the fallback's `/tmp/appimage_extracted_*` copy was undescribed — the page
+now names it and says it may remain if the process is killed. The remaining items
+are recorded as environment limits or open questions, not page edits: the
+bus-less container's `zenity` chooser, its failed "Show results" and its
+second-launch behaviour; the network capture and `HEIC-SOURCE-REVIEW.md` §12 not
+being shipped; and the licence-scope question the PM has now answered. The full
+table is in "Cold-read round 2 findings" above.
