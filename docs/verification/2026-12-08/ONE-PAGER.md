@@ -1088,3 +1088,60 @@ one-pager: 8 sections, 130 lines, 944 words, 4 shell blocks
 `Alpha position:` line still matches `THIRD-PARTY-NOTICES.md` byte for byte —
 `grep -FxF "$(grep '^Alpha position:' THIRD-PARTY-NOTICES.md)" IT-ONE-PAGER.md`
 printed the line and exited 0.
+
+## PM acceptance (2026-12-09)
+
+The product manager (Darticus) accepts `IT-ONE-PAGER.md` as it stands after the
+two cold-read corrections, in writing, on 2026-12-09, for feature 06. That is
+§1's cold-read criterion in the accepted form: both rounds produced page fixes
+rather than a surviving stall, and the page those fixes produced is the page
+accepted here. This section records the acceptance; it does not re-open the
+rounds above.
+
+### The commit this acceptance applies to
+
+```
+page commit: 09d7cbac63d3203fb88bb4ab4a7fc2b9bd25ff87
+```
+
+The page is accepted at that commit, not at a working-tree copy. A later change
+to `IT-ONE-PAGER.md` needs a new acceptance.
+
+### The licence scope, as the PM stated it
+
+The `Alpha position:` line accepts the alpha "handed only to this department's IT
+staff inside the university". The PM's interpretation of that scope:
+
+- Installing the app on machines used by this department's staff is inside this
+  acceptance.
+- Passing the file to other teams, to university central IT, or to anything
+  outside the university needs the licence position revisited first.
+
+That interpretation does not edit the `Alpha position:` line. The line in
+`THIRD-PARTY-NOTICES.md` §7 and in `IT-ONE-PAGER.md` stays byte-identical, and
+the byte comparison still passes at the accepted commit. This answers open
+question (d) in "Environment limits and open questions, not page edits" above,
+and is flagged for feature 07's record and the stage summary.
+
+### The accepted page, checked
+
+At the accepted commit:
+
+```sh
+scripts/verify-one-pager.sh
+```
+
+Observed, exit 0:
+
+```
+one-pager: 8 sections, 130 lines, 936 words, 4 shell blocks
+```
+
+`wc -l IT-ONE-PAGER.md` printed `130`; `grep -c '^## '` printed `8`;
+`grep -FxF "$(grep '^Alpha position:' THIRD-PARTY-NOTICES.md)" IT-ONE-PAGER.md`
+printed the line and exited 0.
+
+The sentence this acceptance added to `## Licences` is: "Installing the app on
+machines used by this department's staff is inside this acceptance. Passing it
+to other teams, university central IT, or outside the university needs the
+licence position revisited first."
