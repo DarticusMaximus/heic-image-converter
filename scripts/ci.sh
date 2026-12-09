@@ -6,7 +6,8 @@ usage() {
 Usage: scripts/ci.sh <subcommand>
 
 Subcommands:
-  trust     Verify the committed codec archives, any extracted libraries, and the vendored heif-rs lock entry
+  trust     Verify the committed codec archives, any extracted libraries, the vendored heif-rs lock
+            entry, and the IT one-pager's content rules (scripts/verify-one-pager.sh)
   frontend  Run the frontend tests (npm test) and frontend build (npm run build)
   rust      Run Rust formatting checks (cargo fmt --check) and tests (cargo test --locked)
   build     Run the Tauri release build without bundling, passing --locked to cargo
@@ -99,6 +100,14 @@ trust() {
   fi
 
   echo "trust gate: heif-rs 26.10.3 locked from vendor/heif-rs (path package)"
+
+  echo "==> IT one-pager content check"
+  if ! scripts/verify-one-pager.sh; then
+    echo "trust gate: the one-pager content check failed; see the rule named above" >&2
+    return 1
+  fi
+  echo "trust gate: the one-pager matches its rules"
+
   echo "trust gate: PASS"
 }
 
