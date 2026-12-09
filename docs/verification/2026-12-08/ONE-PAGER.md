@@ -674,3 +674,180 @@ Scratch, outside the repository, deleted with the machine's temp space:
 /tmp/opencode/f06-task3/out/settings.json     copy of the measured settings file
 /tmp/opencode/f06-task3/out/hsts-storage.sqlite
 ```
+
+## Commands the page shows, with observed results (feature 06, Task 4)
+
+Every command in `IT-ONE-PAGER.md` was run against the delivered artifact before
+the page was committed. There are four `sh` blocks and six command lines: the
+`chmod` and launch pair, the extract-and-run fallback, the `sha256sum` check, and
+the extract plus `ls` pair. `chmod +x`, `sha256sum -c`, `--appimage-extract`, and
+`ls` ran on the host; the two GUI launches ran inside the existing clean image
+`heic-appimage-clean:f49defd4eae3` with Xvfb, the same mechanics
+`scripts/appimage/clean-run.sh` uses.
+
+### What was delivered and where it was staged
+
+The delivery directory is scratch, outside the repository:
+
+```
+/tmp/opencode/f06-task4/delivery/
+  heic-image-converter-0.1.0-x86_64.AppImage          84,953,592 bytes, mode 0755
+  heic-image-converter-0.1.0-x86_64.AppImage.sha256   109 bytes
+  photos/photo.heic
+  photos/rotated.heic
+  photos/mix-08-screenshot.png
+```
+
+It is the Task 3 artifact, unchanged:
+
+| Field | Value |
+|---|---|
+| Artifact SHA-256 | `1030527eadeb0c430bd9a23092b52cea6b529170eb16328656f35a19d3eb8583` |
+| Task 3's recorded SHA-256 | the same value (this file's "Certified inputs" table) |
+| Sidecar contents | `1030527e…8583  heic-image-converter-0.1.0-x86_64.AppImage` |
+| Artifact build tree | `3dca2ed215b774c4621686f00b44dafec77d91ac` (Task 3) |
+| Repository HEAD while verifying | `694796409e9c794f6b7b84936c72591f62049517` (`6947964`, "Measure what the packaged app writes") |
+| Fixtures | `src-tauri/tests/fixtures/{photo.heic,rotated.heic,mix-08-screenshot.png}` |
+
+The artifact was built at `3dca2ed`, before the one-pager existed, so the
+bundled document set it carries is the Task 3 set — `LICENSE`,
+`THIRD-PARTY-NOTICES.md`, `THIRD-PARTY-DEPENDENCIES.md`, and `licenses/` — and
+not yet `IT-ONE-PAGER.md`; feature 06 Task 5 adds that map entry. The page makes
+no claim that this page is inside this artifact.
+
+### 1. Make it executable and run it
+
+Page block 1, run on the host in the delivery directory:
+
+```sh
+chmod +x heic-image-converter-*.AppImage
+```
+
+Observed, exit 0:
+
+```
+chmod-exit=0
+-rwxr-xr-x 1 darticus darticus 84953592 Dec  9 11:13 heic-image-converter-0.1.0-x86_64.AppImage
+```
+
+Page line 2, `./heic-image-converter-*.AppImage`, was run inside the clean
+container. Harness: `/tmp/opencode/f06-task4/run-gui.sh fuse` (scratch, never
+committed), which copies the delivery directory to `/home/tester/delivery`,
+starts Xvfb `:99`, runs the page's command from that directory, waits for an
+`xdotool` window, then stops the app. The container command was:
+
+```sh
+docker run --name f06t4-gui-fuse \
+  --network none \
+  --user 1000:1000 \
+  --device /dev/fuse \
+  --cap-add SYS_ADMIN \
+  -e HOME=/home/tester \
+  -e XDG_RUNTIME_DIR=/run/user/1000 \
+  -e DISPLAY=:99 \
+  -v /tmp/opencode/f06-task4/delivery:/mnt/delivery:ro \
+  heic-appimage-clean:f49defd4eae3 bash -c '<inner script>'
+```
+
+Observed, exit 0 (FUSE launch, the page's first command; the window is the
+result of the line as written, with no arguments):
+
+```
+gui: user: tester (uid=1000)
+gui: cwd: /home/tester/delivery
+gui: files: heic-image-converter-0.1.0-x86_64.AppImage
+heic-image-converter-0.1.0-x86_64.AppImage.sha256
+photos
+gui: Xvfb :99 ready
+gui: launched: ./heic-image-converter-*.AppImage (pid 18)
+gui: window: "HEIC Image Converter" (id 2097155)
+gui: ctrl+Return sends: 3
+gui: launch command exited the window loop
+```
+
+The queue was empty because the command passes no files, so Ctrl+Return wrote no
+outputs; that is the correct behaviour for launching the app alone, and the page
+does not claim otherwise. The conversion itself is the Task 3 evidence in this
+file (`3 JPEGs valid after 2.3s`).
+
+### 2. The FUSE-absent fallback
+
+Page block 2, `./heic-image-converter-*.AppImage --appimage-extract-and-run`, run
+in the same container and harness with `extract-and-run` selected:
+
+```sh
+bash /tmp/opencode/f06-task4/run-gui.sh extract-and-run
+```
+
+The docker invocation is identical to the one above except the container name
+(`f06t4-gui-extract-and-run`) and the launched command, which carries the flag.
+Observed, exit 0:
+
+```
+gui: user: tester (uid=1000)
+gui: cwd: /home/tester/delivery
+gui: launched: ./heic-image-converter-*.AppImage --appimage-extract-and-run (pid 18)
+gui: window: "HEIC Image Converter" (id 2097155)
+gui: ctrl+Return sends: 3
+gui: launch command exited the window loop
+```
+
+### 3. Check the digest against the sidecar
+
+Page block 3, run on the host in the delivery directory:
+
+```sh
+sha256sum -c heic-image-converter-*.AppImage.sha256
+```
+
+Observed, exit 0:
+
+```
+heic-image-converter-0.1.0-x86_64.AppImage: OK
+sha256sum-exit=0
+```
+
+### 4. Unpack it and read the bundled documents
+
+Page block 4, run on the host in an empty scratch directory
+(`/tmp/opencode/f06-task4/extract`):
+
+```sh
+./heic-image-converter-*.AppImage --appimage-extract
+ls squashfs-root/usr/share/doc/heic-image-converter/
+```
+
+Observed, both exit 0:
+
+```
+extract-exit=0
+LICENSE
+licenses
+THIRD-PARTY-DEPENDENCIES.md
+THIRD-PARTY-NOTICES.md
+ls-exit=0
+```
+
+### The page's text checks
+
+`scripts/verify-one-pager.sh` at the committed page:
+
+```
+one-pager: 8 sections, 126 lines, 870 words, 4 shell blocks
+```
+
+Exit 0. `wc -l IT-ONE-PAGER.md` printed `126`; `grep -c '^## '` printed `8`;
+`bash -n` over each of the four `sh` blocks passed inside the checker. The
+`Alpha position:` line in the page is byte-identical to the notices line: the
+checker's `grep -qxF` comparison passed, and a manual
+`grep -FxF "$(grep -m1 '^Alpha position:' THIRD-PARTY-NOTICES.md)" IT-ONE-PAGER.md`
+printed that whole line.
+
+The page's `--selftest` (run to confirm the checker's own cases were intact
+before the page was checked) ended:
+
+```
+selftest: missing-path expect=fail(rule=repository path) observed=fail(rule=repository path)
+selftest: 8 cases passed
+selftest: PASS
+```
