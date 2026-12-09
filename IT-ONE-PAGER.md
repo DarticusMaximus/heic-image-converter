@@ -89,10 +89,11 @@ missing, use the runtime's fallback:
 ./heic-image-converter-*.AppImage --appimage-extract-and-run
 ```
 
-On first run, click Add images or Add folder, pick a format, and press Convert.
-Outputs land next to the originals or in the chosen folder, and the settings are
-the file named above. To update, replace the AppImage file; the settings file
-stays. To remove the app, delete the AppImage file and the settings directory.
+On first run, click Choose images or Choose folder, pick a format, and press
+Convert. Outputs land next to the originals or in the chosen folder, and the
+settings are the file named above. To update, replace the AppImage file; the
+settings file stays. To remove the app, delete the AppImage file and the
+settings directory.
 The prerequisite is x86-64 Linux with glibc 2.39 or newer, and a FUSE-capable
 desktop or the fallback above.
 
