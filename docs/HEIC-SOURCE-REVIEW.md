@@ -747,3 +747,12 @@ This review is not legal advice and does not declare the project compliant.
 §12 states what evidence would clear each gap; producing that evidence is the
 work, and until it exists the gaps stay open.
 
+**Post-review note (2026-12-08).** The `binaries-heif` `26.10.1` build recipe was
+located and vendored as reference text at
+`src-tauri/vendor/heif-bundles/recipe/` on 2026-12-08, which puts §12.1's first
+evidence item in the tree without producing the rebuild it also requires. §12.1's
+reproducibility gap is now the unrecorded vcpkg baseline: the recipe installs
+`libheif[hevc]` against a freshly cloned vcpkg with no baseline commit recorded,
+so it does not reproduce the archive this binary links, and F01–F03 keep the
+dispositions in §11.
+

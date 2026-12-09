@@ -709,3 +709,216 @@ fn redistributor_checklist_covers_lgpl_section_4() {
         &["LICENSE", "GPL-3.0", "in addition to"],
     );
 }
+
+// ---------------------------------------------------------------------------
+// S12: the vendored codec recipe is byte-identical to the tag it names
+// ---------------------------------------------------------------------------
+
+const RECIPE_DIR: &str = "src-tauri/vendor/heif-bundles/recipe";
+
+/// The six recipe files and the SHA-256 each one carries at upstream tag
+/// `26.10.1`, sorted by their vendored path. The expected bytes live here, not
+/// in the `SHA256SUMS` the directory records, so a record that hashes a
+/// different copy of the file cannot agree with itself and pass.
+const RECIPE_FILES: [(&str, &str); 6] = [
+    (
+        "actions/linux/action.yml",
+        "fd9664a2f56dd06ae74750cbc4ff3fc76e20fbed9bb9163dafc9d416c72e8c8f",
+    ),
+    (
+        "actions/macos/action.yml",
+        "7ee5a716c1a93d0ceac192b185a50c7ec5ee8768810fb18c2f898fa962ec7146",
+    ),
+    (
+        "actions/mingw/action.yml",
+        "580d1ccf580c234613a9a3fd312a35251ba9c613ec2620e05958c22958a710f8",
+    ),
+    (
+        "actions/windows/action.yml",
+        "0dc11b53b0e129fe5b91c4c275b8f44ad281648fb53ed8499e241b04cb85ef5f",
+    ),
+    (
+        "build.yml",
+        "e3df156554265d22f25a0e2cef7ac8d7ed8553d83326ba1aff11c397badfda30",
+    ),
+    (
+        "bundle.sh",
+        "cd05c39bd3adc577c957c22fbcce7bb5acbb4bea339c8216a7dc76bc2fe879a6",
+    ),
+];
+
+/// The `sha256sum`-style entries of `recipe/SHA256SUMS`, in file order. A line
+/// that is not `<64-hex>  <path>` fails with its line number, so a malformed
+/// record is never skipped over.
+fn recipe_sums(sums: &str) -> Vec<(String, String)> {
+    sums.lines()
+        .enumerate()
+        .filter_map(|(index, raw)| {
+            let line = raw.trim();
+            if line.is_empty() {
+                return None;
+            }
+            let mut fields = line.split_whitespace();
+            let digest = fields.next().expect("a sha256sum line starts with a hash");
+            let path = fields.next().unwrap_or_else(|| {
+                panic!(
+                    "recipe/SHA256SUMS:{}: expected `<hash>  <path>`, got {line:?}",
+                    index + 1
+                )
+            });
+            assert!(
+                fields.next().is_none(),
+                "recipe/SHA256SUMS:{}: expected `<hash>  <path>`, got {line:?}",
+                index + 1
+            );
+            assert!(
+                digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+                "recipe/SHA256SUMS:{}: not a SHA-256 digest: {digest:?}",
+                index + 1
+            );
+            Some((digest.to_ascii_lowercase(), path.to_owned()))
+        })
+        .collect()
+}
+
+#[test]
+fn recipe_files_match_their_recorded_hashes() {
+    let sums = read_repo_file(&format!("{RECIPE_DIR}/SHA256SUMS"));
+    let recorded = recipe_sums(&sums);
+
+    let recorded_paths: Vec<&str> = recorded.iter().map(|(_, path)| path.as_str()).collect();
+    let expected_paths: Vec<&str> = RECIPE_FILES.iter().map(|(path, _)| *path).collect();
+    assert_eq!(
+        recorded_paths, expected_paths,
+        "recipe/SHA256SUMS must list exactly the six recipe files, sorted by path"
+    );
+
+    for (path, expected) in RECIPE_FILES {
+        let text = read_repo_file(&format!("{RECIPE_DIR}/{path}"));
+        assert_eq!(
+            sha256_hex(text.as_bytes()),
+            expected,
+            "{RECIPE_DIR}/{path} is not the file tag 26.10.1 serves"
+        );
+
+        let recorded_hash = recorded
+            .iter()
+            .find(|(_, recorded_path)| recorded_path == path)
+            .map(|(hash, _)| hash.as_str())
+            .unwrap_or_else(|| panic!("recipe/SHA256SUMS has no entry for {path}"));
+        assert_eq!(
+            recorded_hash, expected,
+            "recipe/SHA256SUMS records the wrong hash for {path}"
+        );
+    }
+
+    let readme = read_repo_file(&format!("{RECIPE_DIR}/README.md"));
+    for needle in ["26.10.1", "c556c74332cccacb9fadb60fbf53b8db3d491f2c"] {
+        assert!(
+            readme.contains(needle),
+            "recipe/README.md must record `{needle}`"
+        );
+    }
+
+    let bundle = read_repo_file(&format!("{RECIPE_DIR}/bundle.sh"));
+    for needle in ["PREFIX=heifrs_", "PUBLIC_REGEX='^heif_'"] {
+        assert!(
+            bundle.contains(needle),
+            "recipe/bundle.sh must contain `{needle}`"
+        );
+    }
+
+    for entry in [
+        "scripts/ci.sh",
+        "scripts/appimage/build.sh",
+        "src-tauri/vendor/heif-rs/build.rs",
+        "src-tauri/tauri.conf.json",
+    ] {
+        let text = read_repo_file(entry);
+        assert!(
+            !text.contains("recipe/"),
+            "{entry} must not mention `recipe/`; the vendored recipe is reference text the build never reads"
+        );
+    }
+
+    println!("recipe files checked: {}", RECIPE_FILES.len());
+}
+
+// ---------------------------------------------------------------------------
+// S13: the alpha licence position is recorded and stays an acceptance
+// ---------------------------------------------------------------------------
+
+/// The PM's written acceptance, verbatim as approved with the feature spec. It
+/// stays one physical line because the one-pager copies it byte-for-byte.
+const ALPHA_POSITION: &str = "Alpha position: F01–F03 are accepted in writing by the product manager (Darticus, 2026-12-08) for this internal alpha, handed only to this department's IT staff inside the university; all three obligations remain open and gate any public release.";
+
+#[test]
+fn alpha_licence_position_is_recorded() {
+    let notice = read_repo_file("THIRD-PARTY-NOTICES.md");
+
+    let positions: Vec<&str> = notice
+        .lines()
+        .filter(|line| line.starts_with("Alpha position:"))
+        .collect();
+    assert_eq!(
+        positions.len(),
+        1,
+        "THIRD-PARTY-NOTICES.md must carry exactly one line starting with `Alpha position:`; found {}",
+        positions.len()
+    );
+    assert_eq!(
+        positions[0], ALPHA_POSITION,
+        "the `Alpha position:` line must equal the approved sentence character for character"
+    );
+
+    let section = level_two_body(&notice, "## 7. Alpha licence position");
+    for needle in [
+        "F01",
+        "F02",
+        "F03",
+        "accepted in writing",
+        "Darticus",
+        "2026-12-08",
+        "inside the university",
+        "not a clearance",
+    ] {
+        assert!(
+            section.contains(needle),
+            "THIRD-PARTY-NOTICES.md §7 must record `{needle}`"
+        );
+    }
+    let recipe_path = format!("{RECIPE_DIR}/");
+    assert!(
+        section.contains(&recipe_path),
+        "THIRD-PARTY-NOTICES.md §7 must point at `{recipe_path}`"
+    );
+
+    let modified = level_two_body(&notice, "## 4. Modified codecs");
+    for needle in ["§7", "does not contain, and has never contained"] {
+        assert!(
+            modified.contains(needle),
+            "THIRD-PARTY-NOTICES.md §4 must keep `{needle}`"
+        );
+    }
+    assert!(
+        modified.contains(&recipe_path),
+        "THIRD-PARTY-NOTICES.md §4 must point at `{recipe_path}`"
+    );
+
+    let review = read_repo_file("docs/HEIC-SOURCE-REVIEW.md");
+    let rows = finding_rows(findings_section(&review));
+    for id in ["F01", "F02", "F03"] {
+        let row = rows
+            .iter()
+            .find(|row| row.id == id)
+            .unwrap_or_else(|| panic!("docs/HEIC-SOURCE-REVIEW.md §11 has no {id} row"));
+        assert!(
+            row.line.contains("open obligation"),
+            "docs/HEIC-SOURCE-REVIEW.md §11's {id} row must still read `open obligation`"
+        );
+        assert!(
+            row.line.contains("stage 04"),
+            "docs/HEIC-SOURCE-REVIEW.md §11's {id} row must still gate `stage 04`"
+        );
+    }
+}

@@ -169,6 +169,12 @@ components, with a licence and source for each — under
 `--appimage-extract`; see
 [docs/BUILD.md](docs/BUILD.md#licences-inside-the-appimage).
 
+This alpha ships on a recorded decision rather than a clearance: the
+`Alpha position` line in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) §7
+names who accepted F01–F03 and for what scope, and the upstream `binaries-heif`
+`26.10.1` build recipe is vendored as reference text at
+`src-tauri/vendor/heif-bundles/recipe/`, which the build never reads.
+
 The strong copyleft is a direct consequence of the bundled codec archive,
 which merges **x265** (GPL-licensed) with libheif and libde265 into one static
 library. Removing the `Heic` output variant does not remove x265: the archive

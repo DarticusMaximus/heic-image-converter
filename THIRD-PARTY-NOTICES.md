@@ -111,9 +111,17 @@ changes applied to produce the static library. A redistributor therefore cannot
 fully satisfy section 3 from this repository alone. The missing input is the
 `binaries-heif` build recipe or the symbol-renaming patch for the whole archive
 — the one that produces the `heifrs_` renaming across libheif, libde265, and
-x265 — for the pinned release. Obtaining it is an open obligation owned by
-stage 04, and it blocks a public binary release until it is cleared or the
-product manager accepts the gap in writing.
+x265 — for the pinned release.
+
+The recipe that was missing when this review was written has since been located
+and vendored as reference text at
+`src-tauri/vendor/heif-bundles/recipe/`. That is a narrower gap, not a solved
+one: the recipe builds from vcpkg with no recorded baseline, so it does not yet
+reproduce the committed archive, and the corresponding library sources still do
+not travel with the binary. The alpha's written acceptance of the remaining gap
+is recorded in §7, and the obligations stay open for any public release. The
+vendored copy is reference text: no build, CI workflow, or Tauri configuration
+reads, fetches, or executes it.
 
 ## 5. Where the exact bytes come from
 
@@ -155,3 +163,40 @@ receives the artifact, but it is not full redistribution compliance on its own:
 the source, relink, and modification duties in section 3 still apply, and the
 missing codec build recipe and symbol-renaming patch described in section 4 are
 not supplied here.
+
+## 7. Alpha licence position (2026-12-08)
+
+Alpha position: F01–F03 are accepted in writing by the product manager (Darticus, 2026-12-08) for this internal alpha, handed only to this department's IT staff inside the university; all three obligations remain open and gate any public release.
+
+That line is the product manager's written decision for this alpha, recorded once
+here as a single physical line because `IT-ONE-PAGER.md` copies it
+byte-for-byte. It does not replace the source review; it records who accepted the
+gap, for what, and until when.
+
+**Scope.** The acceptance covers handing this alpha AppImage to this department's
+IT staff inside the university for evaluation. It does not cover university
+central IT or any other department, a public release, distribution outside the
+university, or a later codec-stack change; those require F01–F03 cleared with the
+evidence `docs/HEIC-SOURCE-REVIEW.md` §12 names.
+
+**Acceptor and date.** Darticus, product manager, 2026-12-08, given with this
+feature's spec.
+
+**Not a clearance.** This is a decision, not a clearance:
+`docs/HEIC-SOURCE-REVIEW.md` §11–§12 and the F01–F03 rows remain the review's
+position, and this section claims no obligation closed.
+
+Each obligation keeps the same status, `accepted in writing`. The evidence that
+makes the decision informed is now in the tree; the table records what each
+obligation has and what it still lacks.
+
+| Obligation | Evidence now in the tree | Still open |
+| --- | --- | --- |
+| F01 — opaque archive, no build recipe (§12.1) | the upstream build recipe vendored at `src-tauri/vendor/heif-bundles/recipe/`, hash-pinned | a recorded vcpkg baseline (or equivalent) and a rebuild that reproduces the manifest hash |
+| F02 — `heifrs_`-renamed libraries, no published patch (§12.2) | `bundle.sh` in the same recipe directory is the renaming recipe, and the committed archive's symbols already show the result | the corresponding source of libheif, libde265, and x265 travelling with the binary |
+| F03 — LGPL-3.0 §4 relink duty (§12.3) | the application source and the build scripts that link the archive are in this repository | the staged relink means and the recorded walkthrough §12.3 names |
+
+The vendored recipe is reference text: this repository never executes it, never
+fetches it, and never wires it into a build. Nothing in this section asserts that
+the alpha is licence-compliant, cleared, or safe to publish; F01–F03 remain open
+obligations for any release beyond the scope above.

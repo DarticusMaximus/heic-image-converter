@@ -198,6 +198,18 @@ The Rust and build gates in `scripts/ci.sh` pass `--locked`
 so CI resolves only what `Cargo.lock` already records: a requirement change that
 would shift the lockfile fails the gate instead of re-resolving.
 
+### Codec recipe (reference only)
+
+`src-tauri/vendor/heif-bundles/recipe/` holds the six files of the upstream
+`binaries-heif` `26.10.1` build recipe — `build.yml`, the four
+`actions/{linux,macos,mingw,windows}/action.yml` files, and `bundle.sh` — copied
+and hash-pinned in `recipe/SHA256SUMS`. The build never reads, fetches, or
+executes it, and no CI script, Tauri config, or `heif-rs` build step names the
+path. The recipe installs the codec through vcpkg with no recorded baseline, so
+it does not reproduce the committed archive. The alpha's position on the
+obligations that gap leaves open is in
+[THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md) §7.
+
 ## Develop
 
 ```bash

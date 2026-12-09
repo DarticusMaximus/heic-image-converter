@@ -1173,6 +1173,35 @@ real CSP observer that can prove a tighter policy safe.
 
 ---
 
+## D30 — The alpha's codec licence obligations are accepted in writing, and the upstream recipe is vendored
+
+**Context.** F01–F03 are open obligations in `docs/HEIC-SOURCE-REVIEW.md` §12
+and block any public binary release. This is the first packaged build, so the
+alpha's licence posture is settled rather than inherited.
+
+**Decision.** F01–F03 are accepted in writing by the product manager (Darticus,
+2026-12-08) for this internal alpha, handed only to this department's IT staff
+inside the university; the acceptance is recorded verbatim in
+`THIRD-PARTY-NOTICES.md` §7 and copied by `IT-ONE-PAGER.md`. The upstream
+`binaries-heif` `26.10.1` build recipe was located and vendored as reference text
+at `src-tauri/vendor/heif-bundles/recipe/`; it is not built, fetched, or executed
+by this repository. The vcpkg baseline is unrecorded, so the recipe does not
+reproduce the committed archive and F01 is not cleared. F02's renaming mechanism
+(`bundle.sh`) is in the tree but the corresponding sources still do not travel;
+F03's relink means are not staged. All three stay open for any public release.
+
+**Alternatives.** (a) Rebuild the codec stack from source — a product non-goal.
+(b) Ship without recording a position — rejected: the gap would travel silently.
+(c) Claim the vendored recipe clears F01 — rejected: no recorded baseline means
+no reproduction.
+
+**Revisit if.** The acceptance's scope changes (central IT, another department,
+public release, distribution outside the university) or the codec stack changes;
+a vcpkg baseline makes the recipe reproduce; or a later stage supplies the
+corresponding sources / relink means.
+
+---
+
 ## Open questions for the PM
 
 1. ~~Is metadata preservation a feature or a non-goal? (Affects D8 and the
