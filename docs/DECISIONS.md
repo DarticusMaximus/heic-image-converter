@@ -886,10 +886,10 @@ and the AppImage output plugin are downloaded by the bundler and unpinned, and
 apt floats within 24.04, so the run records the tool versions and hashes that
 actually produced the bytes. The image tag is keyed on the base digest only, so a
 Dockerfile change needs `docker rmi` before it takes effect. A host build is a
-smoke test at best and is never handed out. The notice assertion (feature 04),
-the network capture (feature 03), and the production CSP rebuild (feature 05) are
-still owed; this decision covers the floor, the clean-box definition, and the
-FUSE prerequisite only.
+smoke test at best and is never handed out. The notice assertion (feature 04,
+D28), the network capture (feature 03, D27), and the production CSP split
+(feature 05, D29) have since landed; this decision covers the floor, the
+clean-box definition, and the FUSE prerequisite only.
 
 **Alternatives.** Build on 22.04 for a lower glibc floor (rejected: the PM set
 24.04 as the desktop the artifact has to run on), use a bare `ubuntu:24.04` as
@@ -987,10 +987,11 @@ test tooling in the clean-box image only. The proof covers the traced process
 tree of the artifact and `HEAD` it names: not a build-time claim (the `heif-rs`
 build script's `ureq` runs before and outside the trace), not a Windows or
 macOS claim (stages 05 and 06), and not a claim about a different artifact —
-feature 05's rebuild re-runs the audit and records its own evidence, and a
-trace from another artifact is not evidence for this one. This closes D26's
-owed network capture. `docs/BUILD.md`, `BEHAVIOR.md`, `ARCHITECTURE.md`,
-`README.md`, and `SSC-HANDOFF.md` state the claim and its limits; the record is
+the production-CSP rebuild (D29) re-runs the audit and records its own evidence
+at `docs/verification/2026-12-08/CSP.md`, and a trace from another artifact is
+not evidence for this one. This closes D26's owed network capture.
+`docs/BUILD.md`, `BEHAVIOR.md`, `ARCHITECTURE.md`, `README.md`, and
+`SSC-HANDOFF.md` state the claim and its limits; the record is
 `docs/verification/2026-12-08/NETWORK.md`.
 
 **Alternatives.** Rely on code inspection alone (rejected: inspection cannot
@@ -1097,6 +1098,78 @@ committed licence set changes; a release has to carry the GTK/WebKit runtime
 texts too; another bundle target (deb/rpm) starts shipping documentation; or the
 inventory's inputs move in a way that makes the pinned container and a host
 disagree.
+
+---
+
+## D29 — Production and development CSPs are separate; the shipped policy carries no development origins
+
+**Context.** `src-tauri/tauri.conf.json` shipped one `csp` string that both
+production and development used, and it named the Vite HMR origins
+`ws://localhost:1420` and `http://localhost:1420`. A packaged app that carries
+them is a recorded defect (`docs/BEHAVIOR.md` observation 5): the shipped app
+permits connections to a development server it never contacts, and the README's
+"only permits its own assets" sentence was false for the built app. The app
+makes no `fetch`, `XMLHttpRequest`, or `WebSocket` call and does not use the
+asset protocol, so the two origins were removable without changing behavior. The
+production policy also has to survive Tauri's own compile-time work: nonces and
+hashes are injected into bundled assets, and the IPC and data-image sources are
+required.
+
+**Decision.** Split the policy into two plain strings under `app.security`:
+
+- **`csp` — the production policy.** `default-src 'self'; img-src 'self' data:;
+  style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ipc:
+  http://ipc.localhost`. It names no development or network origin. `'self'` is
+  the webview's own origin, `ipc:` and `http://ipc.localhost` are Tauri's IPC on
+  Linux/macOS and Windows, and `data:` in `img-src` carries the
+  `data:image/jpeg;base64,…` thumbnails from `load_thumbnail`.
+- **`devCsp` — the development policy.** The production string plus
+  `ws://localhost:1420` and `http://localhost:1420`, byte-identical to the
+  single string that shipped before this change. Tauri's codegen selects it when
+  `dev` is set (`tauri-codegen` `context.rs`:
+  `if dev { dev_csp.or(csp) } else { csp }`, dev being
+  `!cfg!(feature = "custom-protocol")`), so `tauri build` embeds `csp` and
+  `tauri dev` embeds `devCsp`. That selection is a code-cited inference; the
+  config test pins the string, not the selection, and any recorded dev launch
+  says what it observed.
+- **Two tests of the claim.** `src-tauri/src/production_csp.rs` (`cargo test
+  --locked production_csp`) pins the exact production directive map, rejects any
+  development or network origin, asserts `devCsp` is the production policy plus
+  the two origins and equals the pre-change literal, and keeps asset-CSP
+  injection on. `scripts/appimage/check.sh`'s `check_csp` reads both policies
+  from `HEAD` and counts the literals in
+  `<AppDir>/usr/bin/heic-image-converter`; the dev policy must occur once and
+  the production policy twice, so a stale pre-split artifact fails with
+  production count 1.
+
+**Consequences.** The shipped app no longer permits a connection to the
+development server, which it never made. No runtime code, UI, IPC, settings,
+metadata, or capability changed; both policies are single strings, and the
+config grows by one key. `style-src 'unsafe-inline'` and `img-src data:` stay
+allowed — unchanged from the shipped build — because two progress bars set a
+width through React inline styles and Tauri hashes `<style>` elements but not
+style attributes, and because removing either could not be proven safe by a test
+that observes the real policy (jsdom has no CSP). `script-src` stays `'self'`
+with Tauri's compile-time nonces and hashes; `'unsafe-eval'`, `*`, and remote
+script sources are rejected by the test. The artifact check speaks for one
+artifact at the `HEAD` it reads; a count from another binary is not evidence.
+The recorded run is `docs/verification/2026-12-08/CSP.md`.
+
+**Alternatives.** Keep one policy and accept the dev origins in production
+(rejected: it is a recorded defect and the app never contacts them); drop the
+origins and run no HMR (rejected: development loses hot reload for no shipped
+gain); write the policy in Tauri's directive-map form (rejected: the artifact
+check matches the serialized string bytes, which is only well-defined for a
+string policy); remove `style-src 'unsafe-inline'` now (rejected: no test
+observes the real policy, so an unstyled window would be the silent failure);
+add `'unsafe-eval'` to make some tooling work (rejected: the bundle does not
+need it and it widens the policy for nothing).
+
+**Revisit if.** Feature 08 removes the inline width styles, which makes the
+`'unsafe-inline'` allowance stale; a dependency starts needing a real network
+origin; the asset protocol is adopted, which would need `http://asset.localhost`
+in `connect-src` or `asset:` in `img-src`; or a frontend test harness gains a
+real CSP observer that can prove a tighter policy safe.
 
 ---
 

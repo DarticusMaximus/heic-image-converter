@@ -904,10 +904,23 @@ Let `out = settings.output_dir`, `root` = dropped folder, `rel` = path under it.
   `index.html`, CSS `url(…)`, or FFI calls inside a dependency, so it catches
   the common regression on every pull request but does not certify the runtime
   claim; where the two disagree, the audit wins.
-- CSP:
+- Content security policy, split into a shipped value and a development one
+  (D29). The production `csp` is
   `default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline';
-  script-src 'self'; connect-src 'self' ipc: http://ipc.localhost ws://localhost:1420 http://localhost:1420`
-  (the localhost entries exist for Vite HMR in development).
+  script-src 'self'; connect-src 'self' ipc: http://ipc.localhost` and names no
+  development origin; `tauri build` embeds it. `devCsp` adds
+  `ws://localhost:1420` and `http://localhost:1420` for Vite HMR, and
+  `tauri dev` selects it. `connect-src` allows Tauri's IPC — `ipc:` on Linux
+  and macOS, `http://ipc.localhost` on Windows — plus the webview's own origin
+  and no other outbound source. `img-src` allows `data:` because thumbnails
+  arrive from `load_thumbnail` as `data:image/jpeg;base64,…`, and the favicon is
+  a bundled same-origin SVG. `style-src` keeps `'unsafe-inline'` because two
+  progress bars set their width through React inline styles, and Tauri hashes
+  `<style>` elements but not style attributes. `script-src 'self'` is the
+  same-origin bundle with Tauri's compile-time nonces and hashes;
+  `'unsafe-eval'` is not allowed. `cargo test --locked production_csp` pins
+  both strings, and the CSP check in `scripts/appimage/check.sh` counts them in
+  the packaged executable.
 - Capabilities: `core:default`, `dialog:default`, `opener:default`.
 - Output keeps the capture date (under its own tag) and the source colour
   profile in JPEG and PNG; it never carries GPS, Make/Model, `Orientation`,

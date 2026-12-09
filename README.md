@@ -139,10 +139,13 @@ The [docs](docs/) folder is the project's review trail:
 
 ## Privacy
 
-All processing is local. The app ships with a Content Security Policy that
-permits its own assets plus the Vite dev origins (`ws://localhost:1420` and
-`http://localhost:1420`) used for hot reload — a recorded defect owned by
-stage 04. The no-network property is measured on the packaged Linux artifact:
+All processing is local. The app ships under a production Content Security
+Policy that permits its own assets and Tauri's IPC and names no development
+origin; the Vite origins used for hot reload (`ws://localhost:1420` and
+`http://localhost:1420`) live in a separate development-only `devCsp` that
+`tauri dev` selects. The policy is pinned by
+`cargo test --locked production_csp`, and the packaged executable is checked
+for it. The no-network property is measured on the packaged Linux artifact:
 `scripts/ci.sh package` converts a folder inside a container with the network
 removed and audits the whole process tree's syscall trace, which must show zero
 IP sockets, and requires an injected network call to fail the same audit. The

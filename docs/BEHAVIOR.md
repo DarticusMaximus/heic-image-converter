@@ -1261,9 +1261,9 @@ portal dialog plus six M12 states).
 ## Findings from this run
 
 Every item below was observed on 2026-11-18 unless the item says otherwise, and
-is recorded with its disposition. The owning stage is named for each; items 1
-and 2 are fixed — item 1 was confirmed manually on 2026-12-04 — and the rest
-stand as observed.
+is recorded with its disposition. The owning stage is named for each; items 1,
+2, 3, and 5 are fixed — item 1 was confirmed manually on 2026-12-04 — and item
+4 stands as observed.
 
 1. **FIXED (feature 06, D23) — the picker dialog ignored Escape sent to the
    app.** The 2026-11-18 observation: `wtype -k Escape`
@@ -1320,21 +1320,27 @@ stand as observed.
    the earlier informal "estimated 398 KB, actual 398 KB" demo. Evidence:
    OBSERVATIONS.md §M9. Owning stage: 02.
 
-5. **The production CSP carries the Vite dev origins.** `src-tauri/tauri.conf.json`
-   ships `connect-src 'self' ipc: http://ipc.localhost ws://localhost:1420
-   http://localhost:1420`. The two `localhost:1420` entries exist for Vite HMR
-   in development, so the README's "only permits its own assets" sentence and
-   the framing of those entries as dev-only are both incorrect for the built
-   app. Separately, "no network at runtime" is a code-inspection claim: the
+5. **FIXED (feature 05, D29) — the production CSP carried the Vite dev
+   origins.** The observation: `src-tauri/tauri.conf.json` shipped
+   `connect-src 'self' ipc: http://ipc.localhost ws://localhost:1420
+   http://localhost:1420`. The two `localhost:1420` entries existed for Vite
+   HMR in development, so the README's "only permits its own assets" sentence
+   and the framing of those entries as dev-only were both incorrect for the
+   built app. The policy is now split: the shipped `csp` is the five-directive
+   production policy and names neither origin, while `devCsp` keeps the old
+   string — `http://localhost:1420` and `ws://localhost:1420` included — for
+   `tauri dev`. `src-tauri/src/production_csp.rs` pins both strings and
+   `scripts/appimage/check.sh` counts them in the packaged executable.
+   Separately, "no network at runtime" is a code-inspection claim: the
    application code and its normal dependency graph contain no HTTP client;
    `ureq` appears only as a build-dependency of `heif-rs` (it fetches codec
    binaries at build time), and `reqwest` appears only in Tauri's cross-target
    graph, not in the Linux build. No runtime capture has been performed.
    (superseded 2026-12-08 — see the No-network proof in docs/BUILD.md)
-   Evidence: `src-tauri/tauri.conf.json`, `cargo tree -i ureq`,
+   Evidence: `src-tauri/tauri.conf.json`, `src-tauri/src/production_csp.rs`,
+   `scripts/appimage/check.sh`, `cargo tree -i ureq`,
    `cargo tree --target all -i reqwest`, and this run's build record. Owning
-   stage: 04 (portable Linux delivery owns CSP tightening, the runtime capture,
-   and the IT one-pager).
+   stage: 04 (closed by feature 05).
 
 6. **"HEIC output is standard-compliant" is narrower than the words imply.**
    M8 validated one file with one external decoder: `heif-info` read it as

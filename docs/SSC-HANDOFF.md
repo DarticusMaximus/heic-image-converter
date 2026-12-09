@@ -184,7 +184,7 @@ the baseline is specified and verified.
 | Metadata policy | — | Settled 2026-11-30 (D8 update): keep the capture date and colour profile, drop GPS and everything else |
 | Settings storage — resolved by D19: human-readable config file under the app config dir | — | Never lost to an identifier change without an intentional migration |
 | Second launch — resolved by D22: the single-instance plugin hands its files to the running window and exits | — | One process; idle launches adopt paths, a launch during a conversion gets the busy notice. The Flatpak DBus name and packaging are stage 04 |
-| Linux packaging — AppImage built, checked, and launched in a stock-desktop container from the pinned 24.04/glibc 2.39 image (D26) | Low | `scripts/ci.sh package` builds from `HEAD` and proves the window and three conversions as uid 1000. Target machines need `fuse3` (`fusermount3` + `/dev/fuse`), the one runtime prerequisite the artifact cannot bundle. The runtime network audit passes on the packaged artifact: zero IP sockets in a network-less traced run, and an injected connect fails it — `docs/verification/2026-12-08/NETWORK.md`. The artifact also carries the licence set and `THIRD-PARTY-DEPENDENCIES.md` under `/usr/share/doc/heic-image-converter/`, checked against `HEAD` (D28); that inventory does not cover the GTK/WebKit runtime texts. Still owed: production CSP rebuild (feature 05). A host-built AppImage carries glibc 2.44 and is not distributable |
+| Linux packaging — AppImage built, checked, and launched in a stock-desktop container from the pinned 24.04/glibc 2.39 image (D26) | Low | `scripts/ci.sh package` builds from `HEAD` and proves the window and three conversions as uid 1000. Target machines need `fuse3` (`fusermount3` + `/dev/fuse`), the one runtime prerequisite the artifact cannot bundle. The runtime network audit passes on the packaged artifact: zero IP sockets in a network-less traced run, and an injected connect fails it — `docs/verification/2026-12-08/NETWORK.md`. The artifact also carries the licence set and `THIRD-PARTY-DEPENDENCIES.md` under `/usr/share/doc/heic-image-converter/`, checked against `HEAD` (D28); that inventory does not cover the GTK/WebKit runtime texts. The packaged build carries the production CSP (no dev origins), and the artifact check counts both policies (D29; `docs/verification/2026-12-08/CSP.md`). A host-built AppImage carries glibc 2.44 and is not distributable |
 
 ### Test coverage
 
@@ -328,7 +328,9 @@ Do not ask all five in one turn; pick the two that block planning.
       enough for the product.
 - [ ] Audit the IPC surface: only the listed commands exist; `startup_paths`
       filters arguments correctly.
-- [ ] Check the CSP and capability lists against what the app actually uses.
+- [ ] Check the capability list against what the app actually uses. The CSP half
+      is settled by D29: `cargo test --locked production_csp` pins both policies
+      and `scripts/appimage/check.sh` counts them in the artifact.
 - [ ] Look for dead code, unused settings, and TODO-free but unfinished edges.
 
 **Safety**

@@ -205,9 +205,10 @@ npm install
 npm run tauri dev
 ```
 
-Dev mode loads the frontend from Vite on `http://localhost:1420` with HMR. The
-CSP includes `ws://localhost:1420` and `http://localhost:1420` for that reason;
-production assets are served from the app itself.
+Dev mode loads the frontend from Vite on `http://localhost:1420` with HMR. Those
+origins live in `devCsp`, which `tauri dev` selects; the shipped `csp` names only
+the app's own assets and Tauri IPC, and `tauri build` embeds that one. See
+[Content security policy](#content-security-policy).
 
 Seed the queue from the command line. The second `--` separates the app's
 arguments from the runner's, so only what follows it reaches the app:
@@ -744,6 +745,60 @@ proves the comparison is numeric (`GLIBC_2.4` sorts below `GLIBC_2.39`), so a
 string compare cannot pass by luck. The selftest runs on every check, not only
 on request.
 
+### Content security policy
+
+The webview runs under one of two policies, both single strings under
+`app.security` in `src-tauri/tauri.conf.json`. The shipped `csp`:
+
+```
+default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ipc: http://ipc.localhost
+```
+
+`devCsp` is the same policy plus the two Vite HMR origins, `ws://localhost:1420`
+and `http://localhost:1420`; it is byte-identical to the single string that
+shipped before the split. Tauri's codegen selects `devCsp` when `dev` is set and
+`csp` otherwise (`tauri-codegen` `context.rs`:
+`if dev { dev_csp.or(csp) } else { csp }`, dev being
+`!cfg!(feature = "custom-protocol")`), so `tauri build` embeds the production
+policy and `tauri dev` embeds the development one. The production value names no
+development origin.
+
+Two sources in the production policy are allowances that predate the split and
+are unchanged. `connect-src 'self' ipc: http://ipc.localhost` is Tauri's IPC —
+`ipc:` on Linux and macOS, `http://ipc.localhost` on Windows — plus the
+webview's own origin, and no other outbound origin. `img-src 'self' data:`
+carries thumbnails, which `load_thumbnail` returns as
+`data:image/jpeg;base64,…`, and the bundled same-origin favicon. `style-src` also
+keeps `'unsafe-inline'`: two progress bars set their width through React inline
+styles (`src/App.tsx:611`, `src/components/SettingsRail.tsx:248`), and Tauri
+hashes `<style>` elements but not style attributes. Removing it is out of scope
+because no test observes the real policy — jsdom has no CSP — so a silent
+unstyled UI would be the failure mode. `script-src 'self'` is the same-origin
+bundle; Tauri injects nonces and hashes at compile time, and `'unsafe-eval'` is
+not allowed and must not be added.
+
+`cargo test --locked production_csp` (`src-tauri/src/production_csp.rs`) pins
+the exact production directives, rejects any development or network origin,
+asserts `devCsp` is the production policy plus the two Vite origins and equals
+the pre-change string, and checks asset-CSP injection stays on. That `tauri dev`
+selects `devCsp` is Tauri's documented code path, cited above, not something the
+test executes.
+
+`scripts/appimage/check.sh` proves the artifact, not the config. `check_csp`
+reads both policies from `HEAD`, counts the production and dev literals in
+`<AppDir>/usr/bin/heic-image-converter` with `grep -aoF | wc -l`, and asserts the
+dev policy occurs exactly once and the production policy twice when the dev
+policy begins with it (otherwise once). A stale pre-split artifact carries
+only the old string, so its production count is 1 and the check fails. It runs
+from the artifact path and from `--dir`, `--csp <file>` runs it alone, and
+`--selftest` stages a dev-only file (must fail as stale) and a
+production-plus-dev file (must pass). It prints
+`csp: production x2, dev x1 embedded, no dev origins`.
+
+A blank development window with CSP errors in the console means `devCsp` lost one
+of the two Vite origins; the shipped `csp` is not the one `tauri dev` uses. The
+recorded run is `docs/verification/2026-12-08/CSP.md`.
+
 ### Licences inside the AppImage
 
 The artifact carries the licence set at
@@ -890,11 +945,12 @@ requires `GLIBC_2.43`/`GLIBC_2.44`; it aborts on Ubuntu 24.04. It is fine for a
 local smoke test and must not be distributed. The container build is the only
 distributable Linux artifact.
 
-### What this feature does not cover
+### What this feature did not cover at first
 
-- **The production CSP.** The artifact is built with the current
-  `tauri.conf.json` CSP, which still carries the Vite dev origins. Rebuilding
-  under the tightened production CSP is feature 05.
+The production policy, owed by feature 05, now ships in the artifact: the
+packaged build carries the production `csp` and `scripts/appimage/check.sh`
+counts it and the dev policy in the executable. See
+[Content security policy](#content-security-policy).
 
 The licence set, owed by feature 04 of stage 04, now ships inside the artifact;
 see [Licences inside the AppImage](#licences-inside-the-appimage).
@@ -1041,8 +1097,9 @@ It does not prove a build-time claim: the vendored `heif-rs` build script uses
 `ureq` to fetch codec archives, and that runs before and outside the traced
 app. It says nothing about Windows or macOS, which stages 05 and 06 own. And it
 does not transfer to a different artifact: a trace names one artifact's bytes
-and one `HEAD`. Re-run `scripts/ci.sh package` for a different build; feature
-05's CSP rebuild records its own evidence because the audit lives inside
+and one `HEAD`. Re-run `scripts/ci.sh package` for a different build; the
+production-CSP rebuild records its own run at
+`docs/verification/2026-12-08/CSP.md`, because the audit lives inside
 `clean-run.sh`.
 
 ### Evidence
@@ -1135,7 +1192,7 @@ warnings until it is.
 
 | Symptom | Likely cause |
 |---|---|
-| Blank window in dev, CSP errors in console | CSP is missing the dev localhost origins |
+| Blank window in dev, CSP errors in console | `devCsp` in `tauri.conf.json` is missing a Vite origin; it needs both `ws://localhost:1420` and `http://localhost:1420` |
 | `heif-rs` fails with a checksum mismatch | A committed archive, an extracted library or `include/` tree, or a cached `bindings.rs` does not match the pin; run `scripts/heif-artifacts.sh verify` and follow its `fix:` line. A header mismatch names the cache directory to delete, after which the build re-extracts from the archive |
 | `heif-rs: committed codec artifact <archive> is missing` | A committed archive is absent from `src-tauri/vendor/heif-bundles/`. The build never fetches a committed artifact; restore it with `scripts/heif-artifacts.sh fetch <archive>`, which keeps the download only if it matches the manifest |
 | `heif-rs: no pinned codec artifact for target …` | The target is not one of the eight in the manifest; `HEIF_BINARIES_DIR` is the escape hatch |
