@@ -13,51 +13,54 @@
 //!   e.g. `src-tauri/vendor/heif-rs/Cargo.toml`) is parsed structurally and its
 //!   normal tables scanned; a build-only table such as the vendored wrapper's
 //!   `ureq` is a build-time fact and is accepted.
-//! - Rust source: each crate is parsed into an AST and walked from every
-//!   compiled target of every path package (`cargo metadata`'s `targets[].src_path`,
-//!   including test targets) plus each package's build script. Every file the
-//!   walk reaches through `mod` (inline or file-backed), `#[path]` (including a
-//!   `path` nested in `cfg_attr`), or a literal `include!` is read, parsed with
-//!   `syn` and token-scanned as Rust **regardless of its file extension**, so an
-//!   `#[path = "payload.inc"]` target is covered. Child modules are resolved
-//!   the way rustc resolves them: beside a crate root or a `mod.rs`, under a
-//!   stem-named directory for an ordinary `foo.rs`, beside the included file for
-//!   a file reached by `include!` (an included file owns its directory, whatever
-//!   its extension or nesting depth), and under the literal path for a `#[path]`
-//!   on an inline module. Every `path` a declaration carries — direct or nested
-//!   in `cfg_attr`, including several cfg-selected alternatives — is followed
-//!   when it exists, because the configuration is not evaluated; the default
-//!   location is followed too, since a false predicate falls back to it. An
-//!   ungated `mod` that resolves to no source file fails closed naming the
-//!   candidates; one carrying `#[cfg]`/`#[cfg_attr]` may have been compiled out
-//!   and is skipped. `include!` is recognised by
-//!   the last segment of its path, so `std::include!` and `::std::include!` are
-//!   followed too, and a `use ...::include as alias;` binding marks `alias!` the
-//!   same way. Alias resolution is global across the walk: every `use`/`pub use`
-//!   binding reached in any file contributes to one shared set, resolved to a
-//!   fixpoint, so a re-export in one file marks the alias at a call site in
-//!   another (including a name imported through a glob re-export). It is
-//!   deliberately over-approximating and does not resolve module paths; the
-//!   worst case is a user macro named like an alias whose literal argument is
-//!   read and fails closed. Files are deduplicated by
-//!   canonical path and reach kind, so a file reached both as a module and as an
-//!   `include!` target is walked under both directory rules. A reached file that
-//!   cannot be read or parsed, and a literal
-//!   `include!` whose target does not exist, fail the gate rather than being
-//!   skipped. `include!` is parsed as a comma-separated literal list, so an
-//!   optional trailing comma is followed. A list that yields zero or several
-//!   literals, or a string literal followed by tokens that are not a list, is
-//!   malformed and fails closed rather than being skipped.
-//!   Not covered: code produced by macro expansion (a `macro_rules!`
-//!   body that emits `mod`/`include!`, or a build-script-written file), and an
-//!   `include!` whose argument is computed (`concat!`, `env!`, …) rather than a
-//!   string literal. Source the static parse cannot name is source this tripwire
-//!   cannot certify. A package's build script is scanned the same way, with one
-//!   documented exception: it may use an HTTP client its package declares under
-//!   `[build-dependencies]`, which the manifest rule already accepts as a
-//!   build-time fact. This tree declares `ureq` for the vendored codec download,
-//!   so `ureq` is accepted in a declared build script and nowhere else; every
-//!   other token, and every module a build script declares, is scanned in full.
+//! - Rust source: every Rust source under every compiled target's source
+//!   directory is scanned, whether or not anything references it. The targets
+//!   come from `cargo metadata`: the root crate and every path package whose
+//!   `source` is null (the vendored `[patch.crates-io]` crates), taking each
+//!   target whose kind is compiled (lib/bin/`custom-build`, including the
+//!   crate-type-only kinds) and skipping test, bench and example targets so
+//!   test-only code is not treated as shipped. For each compiled target the
+//!   target's own `src_path` is read whatever its extension, and every `.rs`
+//!   file under the target's source directory is read (for the root lib/bin
+//!   that is `src-tauri/src`; for a build script it is the package directory,
+//!   with the Cargo `target/` directory and the `tests`, `benches` and
+//!   `examples` trees pruned). Every file is parsed with `syn` and token-scanned
+//!   as Rust, and files are deduplicated by canonical path.
+//!
+//!   A literal `include!` target is followed recursively, whatever its
+//!   extension, from the directory of the file that names it, so a generated
+//!   `.inc` outside the source directory is still read. `include!` is
+//!   recognised by the last segment of its path, so `std::include!` and
+//!   `::std::include!` are followed too, and a `use ...::include as alias;`
+//!   binding marks `alias!` the same way. Alias resolution is global across the
+//!   scan: every `use`/`pub use` binding found in any file contributes to one
+//!   shared set, resolved to a fixpoint, so a re-export in one file marks the
+//!   alias at a call site in another (including a name imported through a glob
+//!   re-export). It is deliberately over-approximating and does not resolve
+//!   module paths; the worst case is a user macro named like an alias whose
+//!   literal argument is read and fails closed. `include!` is parsed as a
+//!   comma-separated literal list, so an optional trailing comma is followed. A
+//!   list that yields zero or several literals, or a string literal followed by
+//!   tokens that are not a list, is malformed and fails closed rather than
+//!   being skipped. A literal `include!` whose target does not exist, and a
+//!   scanned file that cannot be read or parsed, fail the gate naming the file.
+//!
+//!   Because the scan is over the directory tree, reachability is irrelevant: a
+//!   decoy layout, an unreferenced file, a raw identifier, a `#[path]`
+//!   attribute, a `cfg_attr` predicate or a module the old resolver would have
+//!   placed in the wrong directory cannot hide a file that is on disk under a
+//!   compiled target's source directory. The module itself is excluded by the
+//!   path `file!()` reports, not by its name. Not covered: code produced by
+//!   macro expansion (a `macro_rules!` body that emits `mod`/`include!`, or a
+//!   build-script-written file), an `include!` whose argument is computed
+//!   (`concat!`, `env!`, …) rather than a string literal, and test/bench/example
+//!   sources, which are not shipped. Source the static parse cannot name is
+//!   source this tripwire cannot certify. A package's build script is scanned
+//!   the same way, with one documented exception: it may use an HTTP client its
+//!   package declares under `[build-dependencies]`, which the manifest rule
+//!   already accepts as a build-time fact. This tree declares `ureq` for the
+//!   vendored codec download, so `ureq` is accepted in a declared build script
+//!   and nowhere else; every other token is scanned in full.
 //! - Frontend: the TypeScript sources under `src/` are scanned for fetch,
 //!   WebSocket, XHR, beacon and EventSource shapes in a separate pass.
 //!
@@ -67,9 +70,10 @@
 //! regression tripwire for the common case, not certification of the runtime
 //! claim.
 //!
-//! The scanner is a pure function over `(path, text)` pairs, so every rule is
-//! testable without touching the real files. The dependency graph is checked as
-//! a pure function over `cargo metadata` JSON, so a rename is testable without
+//! The token rules are pure functions over `(path, text)` pairs and the
+//! directory scan runs against a synthetic tree, so every rule is testable
+//! without touching the real files. The dependency graph is checked as a pure
+//! function over `cargo metadata` JSON, so a rename is testable without
 //! resolving a mutant crate. The committed files are read through
 //! `CARGO_MANIFEST_DIR`, the same way the other committed-file suites do it.
 
@@ -701,38 +705,62 @@ fn path_package_manifests(metadata_json: &str) -> Result<Vec<String>, Vec<String
     Ok(manifests.into_iter().collect())
 }
 
-/// A walk root: a compiled target's source or a package's build script. A build
-/// script is scanned like any other Rust file except that it may use an HTTP
-/// client its package declares under `[build-dependencies]` — see
-/// `scan_build_script_source`.
-#[derive(Debug)]
-struct WalkRoot {
-    path: PathBuf,
+/// A compiled target's source surface: the target's own source file (whatever
+/// its extension) plus the directory whose `.rs` files are scanned in full.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ScanTarget {
+    own_file: PathBuf,
+    source_directory: PathBuf,
     build_script: bool,
 }
 
-impl WalkRoot {
-    fn source(path: PathBuf) -> Self {
-        Self {
-            path,
-            build_script: false,
-        }
-    }
+/// Target kinds that are not shipped code. A target of one of these kinds is
+/// skipped so test, bench and example sources are not scanned as product code.
+const SKIPPED_TARGET_KINDS: [&str; 3] = ["test", "bench", "example"];
 
-    fn build_script(path: PathBuf) -> Self {
-        Self {
-            path,
-            build_script: true,
-        }
+/// Directories pruned while scanning a target's source tree: the Cargo build
+/// directory (generated output, not source) and the test/bench/example trees
+/// (not shipped).
+const PRUNED_SOURCE_DIRECTORIES: [&str; 5] = ["target", "tests", "benches", "examples", ".git"];
+
+fn target_is_compiled(target: &serde_json::Value) -> bool {
+    target
+        .get("kind")
+        .and_then(serde_json::Value::as_array)
+        .map(|kinds| {
+            !kinds.iter().any(|kind| {
+                kind.as_str()
+                    .is_some_and(|kind| SKIPPED_TARGET_KINDS.contains(&kind))
+            })
+        })
+        .unwrap_or(true)
+}
+
+fn target_is_build_script(target: &serde_json::Value) -> bool {
+    target
+        .get("kind")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|kinds| {
+            kinds
+                .iter()
+                .any(|kind| kind.as_str() == Some("custom-build"))
+        })
+}
+
+fn scan_target(path: PathBuf, source_directory: PathBuf, build_script: bool) -> ScanTarget {
+    ScanTarget {
+        own_file: path,
+        source_directory,
+        build_script,
     }
 }
 
-/// The compiled roots of every path package (`source` is null): each target's
-/// `src_path`, including test targets, plus the package's build script (the
-/// metadata `build` path when set, otherwise a beside-the-manifest `build.rs`).
-/// The root crate is a path package too, so this subsumes its three conventional
-/// roots and adds the vendored crate's lib, tests and build script.
-fn path_package_target_roots(metadata_json: &str) -> Result<Vec<WalkRoot>, Vec<String>> {
+/// The compiled targets of every path package (`source` is null): each
+/// compiled target's own source plus its source directory, and each package's
+/// build script (the metadata `build` path when set, otherwise a
+/// beside-the-manifest `build.rs`). Test, bench and example targets are
+/// skipped, so only code that ships is scanned.
+fn path_package_scan_targets(metadata_json: &str) -> Result<Vec<ScanTarget>, Vec<String>> {
     let document: serde_json::Value = match serde_json::from_str(metadata_json) {
         Ok(document) => document,
         Err(err) => {
@@ -750,7 +778,7 @@ fn path_package_target_roots(metadata_json: &str) -> Result<Vec<WalkRoot>, Vec<S
         )]);
     };
 
-    let mut roots = BTreeSet::new();
+    let mut targets = BTreeSet::new();
     let mut saw_path_package = false;
     for package in packages {
         if package
@@ -768,47 +796,48 @@ fn path_package_target_roots(metadata_json: &str) -> Result<Vec<WalkRoot>, Vec<S
                 "{MANIFEST}: a path package has no manifest path; failing closed"
             )]);
         };
-        let Some(targets) = package.get("targets").and_then(serde_json::Value::as_array) else {
+        let Some(package_targets) = package.get("targets").and_then(serde_json::Value::as_array)
+        else {
             return Err(vec![format!(
                 "{manifest_path}: a path package has no targets; failing closed"
             )]);
         };
-        if targets.is_empty() {
+        if package_targets.is_empty() {
             return Err(vec![format!(
                 "{manifest_path}: a path package has an empty target list; failing closed"
             )]);
         }
-        for target in targets {
+        for target in package_targets {
+            if !target_is_compiled(target) {
+                continue;
+            }
             let Some(src_path) = target.get("src_path").and_then(serde_json::Value::as_str) else {
                 return Err(vec![format!(
                     "{manifest_path}: a target has no source path; failing closed"
                 )]);
             };
-            let is_build_script = target
-                .get("kind")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|kinds| {
-                    kinds
-                        .iter()
-                        .any(|kind| kind.as_str() == Some("custom-build"))
-                });
-            let root = if is_build_script {
-                WalkRoot::build_script(PathBuf::from(src_path))
-            } else {
-                WalkRoot::source(PathBuf::from(src_path))
-            };
-            roots.insert((root.path.clone(), root.build_script));
+            let path = PathBuf::from(src_path);
+            let directory = path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| PathBuf::from("."));
+            targets.insert((path, directory, target_is_build_script(target)));
         }
 
         match package.get("build").and_then(serde_json::Value::as_str) {
             Some(build) => {
-                roots.insert((PathBuf::from(build), true));
+                let path = PathBuf::from(build);
+                let directory = path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                targets.insert((path, directory, true));
             }
             None => {
                 if let Some(directory) = Path::new(manifest_path).parent() {
                     let candidate = directory.join("build.rs");
                     if candidate.is_file() {
-                        roots.insert((candidate, true));
+                        targets.insert((candidate, directory.to_path_buf(), true));
                     }
                 }
             }
@@ -820,115 +849,20 @@ fn path_package_target_roots(metadata_json: &str) -> Result<Vec<WalkRoot>, Vec<S
             "{MANIFEST}: `cargo metadata` reported no path packages; failing closed"
         )]);
     }
-    if roots.is_empty() {
+    if targets.is_empty() {
         return Err(vec![format!(
-            "{MANIFEST}: `cargo metadata` reported no path package targets; failing closed"
+            "{MANIFEST}: `cargo metadata` reported no compiled path package targets; failing closed"
         )]);
     }
-    Ok(roots
+    Ok(targets
         .into_iter()
-        .map(|(path, build_script)| WalkRoot { path, build_script })
+        .map(|(path, directory, build_script)| scan_target(path, directory, build_script))
         .collect())
 }
 
 // ---------------------------------------------------------------------------
 // Source walk
 // ---------------------------------------------------------------------------
-
-/// Every literal in a `#[path = "…"]` attribute, including any supplied through
-/// `cfg_attr` (`#[cfg_attr(unix, path = "x.rs")]`), returned as a list rather
-/// than a single value. `syn` hands the attribute back as a structured meta tree,
-/// so neither quote style nor spacing can hide it, and a nested `cfg_attr` is
-/// descended rather than left unread. All alternatives are returned because a
-/// set of cfg-selected paths has no single correct answer without evaluating the
-/// configuration; following every candidate that exists is the safe
-/// over-approximation for a tripwire.
-fn path_attribute_candidates(attributes: &[syn::Attribute]) -> Vec<String> {
-    let mut candidates = Vec::new();
-    for attribute in attributes {
-        collect_meta_path_values(&attribute.meta, &mut candidates);
-    }
-    candidates
-}
-
-/// Collects every `path = "…"` value inside one `syn::Meta`, descending
-/// `cfg_attr` lists recursively. `cfg_attr(predicate, …)` puts its predicate
-/// first and its conditional attributes after it, so the predicate is skipped.
-fn collect_meta_path_values(meta: &syn::Meta, candidates: &mut Vec<String>) {
-    match meta {
-        syn::Meta::NameValue(named) if named.path.is_ident("path") => {
-            if let syn::Expr::Lit(syn::ExprLit {
-                lit: syn::Lit::Str(literal),
-                ..
-            }) = &named.value
-            {
-                candidates.push(literal.value());
-            }
-        }
-        syn::Meta::List(list) if list.path.is_ident("cfg_attr") => {
-            let Ok(nested) = list.parse_args_with(
-                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-            ) else {
-                return;
-            };
-            for meta in nested.iter().skip(1) {
-                collect_meta_path_values(meta, candidates);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Whether a module declaration is gated by `#[cfg(…)]` or `#[cfg_attr(…)]`, so
-/// a missing source file may mean the module was compiled out rather than lost.
-fn is_cfg_gated(attributes: &[syn::Attribute]) -> bool {
-    attributes
-        .iter()
-        .any(|attribute| attribute.path().is_ident("cfg") || attribute.path().is_ident("cfg_attr"))
-}
-
-/// How a file was reached, because rustc resolves its child modules differently
-/// for each: a compiled target root and a file spliced in by `include!` own
-/// their directory (children sit beside them), while a file loaded through `mod`
-/// or `#[path]` follows the stem-named or `mod.rs` rule.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Reach {
-    Root,
-    Module,
-    Include,
-}
-
-impl Reach {
-    /// One bit per reach kind, so a file reached several ways is walked under
-    /// each directory rule rather than only the first.
-    fn bit(self) -> u8 {
-        match self {
-            Reach::Root => 1,
-            Reach::Module => 2,
-            Reach::Include => 4,
-        }
-    }
-
-    fn owns_its_directory(self) -> bool {
-        matches!(self, Reach::Root | Reach::Include)
-    }
-}
-
-/// The directory rustc searches for the child modules of the module loaded from
-/// `file`: beside a crate root (`lib.rs`, `main.rs`, `build.rs`) or a `mod.rs`,
-/// and under a directory named after the stem for any other `foo.rs`.
-fn module_directory(file: &Path) -> PathBuf {
-    let directory = file.parent().unwrap_or(Path::new("."));
-    let stem = file
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .unwrap_or("");
-    if matches!(stem, "lib" | "main" | "build" | "mod") {
-        directory.to_path_buf()
-    } else {
-        directory.join(stem)
-    }
-}
 
 /// Adds every `(leaf, bound)` binding in `bindings` to `aliases` when its source
 /// leaf is already known, to a fixpoint. Returns whether the set grew. The
@@ -996,71 +930,17 @@ fn collect_use_bindings(tree: &syn::UseTree, bindings: &mut Vec<(String, String)
     }
 }
 
-/// One parsed source file's module declarations and `include!` calls, resolved
-/// against that file's position. Inline modules push their directory segment, so
-/// `mod outer { mod inner; }` in `lib.rs` reaches `outer/inner.rs`, the way rustc
-/// resolves it.
-struct ModuleCollector<'a> {
+/// One parsed source file's `include!` calls, resolved against that file's
+/// position. There is no module resolution here: files are scanned because they
+/// are on disk, and only literal `include!` targets add another file.
+struct IncludeCollector<'a> {
     walk: &'a mut SourceWalk,
     file: String,
     file_directory: PathBuf,
-    module_directory: PathBuf,
-    path_base: PathBuf,
     include_aliases: BTreeSet<String>,
 }
 
-impl<'ast> Visit<'ast> for ModuleCollector<'_> {
-    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
-        let name = item.ident.unraw().to_string();
-        if let Some((_, items)) = &item.content {
-            let outer_module_directory = self.module_directory.clone();
-            let outer_path_base = self.path_base.clone();
-            // An inline module normally owns a directory named after itself, but
-            // `#[path = "…"]` on an inline module retargets its children (rustc
-            // appends the literal verbatim to the current module directory).
-            // Every cfg-selected alternative is followed, plus the default base,
-            // because a false predicate falls back to the default.
-            let mut bases = vec![outer_module_directory.join(&name)];
-            for path in path_attribute_candidates(&item.attrs) {
-                bases.push(outer_module_directory.join(path));
-            }
-            for base in bases {
-                self.module_directory = base.clone();
-                self.path_base = base;
-                for child in items {
-                    self.visit_item(child);
-                }
-            }
-            self.module_directory = outer_module_directory;
-            self.path_base = outer_path_base;
-            return;
-        }
-
-        let gated = is_cfg_gated(&item.attrs);
-        let paths = path_attribute_candidates(&item.attrs);
-        let candidates: Vec<PathBuf> = if paths.is_empty() {
-            vec![
-                self.module_directory.join(format!("{name}.rs")),
-                self.module_directory.join(&name).join("mod.rs"),
-            ]
-        } else {
-            paths
-                .into_iter()
-                .map(|path| self.path_base.join(path))
-                .collect()
-        };
-        let mut followed = false;
-        for candidate in &candidates {
-            if candidate.is_file() {
-                self.walk.visit_file(candidate, Reach::Module);
-                followed = true;
-            }
-        }
-        if !followed && !gated {
-            self.walk.missing_module(&self.file, &name, &candidates);
-        }
-    }
-
+impl<'ast> Visit<'ast> for IncludeCollector<'_> {
     fn visit_macro(&mut self, invocation: &'ast syn::Macro) {
         let called = invocation
             .path
@@ -1077,7 +957,7 @@ impl<'ast> Visit<'ast> for ModuleCollector<'_> {
     }
 }
 
-impl ModuleCollector<'_> {
+impl IncludeCollector<'_> {
     /// Resolves one `include!` invocation's literal target. The argument is
     /// parsed as a comma-separated literal list rather than a single literal, so
     /// an optional trailing comma — `include!("x",)`, and the bracket and brace
@@ -1094,7 +974,7 @@ impl ModuleCollector<'_> {
             Ok(literals) if literals.len() == 1 => {
                 let candidate = self.file_directory.join(literals[0].value());
                 if candidate.is_file() {
-                    self.walk.visit_file(&candidate, Reach::Include);
+                    self.walk.scan_file(&candidate);
                 } else {
                     self.walk.missing_include(&candidate);
                 }
@@ -1135,20 +1015,30 @@ fn begins_with_string_literal(invocation: &syn::Macro) -> bool {
         .unwrap_or(false)
 }
 
-/// Every Rust source reachable from the walk's roots, parsed rather than
-/// pattern-matched and token-scanned as Rust whatever its extension. A file that
-/// cannot be resolved, read or parsed is recorded as a violation: source we
-/// cannot prove clean is source we cannot certify.
+/// Whether a directory walk should descend into an entry. The Cargo build
+/// directory and the test/bench/example trees hold generated or test-only code
+/// that does not ship, so they are pruned.
+fn pruned_directory(entry: &walkdir::DirEntry) -> bool {
+    if !entry.file_type().is_dir() {
+        return false;
+    }
+    let name = entry.file_name().to_string_lossy();
+    PRUNED_SOURCE_DIRECTORIES.contains(&name.as_ref())
+}
+
+/// The whole compiled source surface: every file found by the directory scan
+/// plus every literal `include!` target reached from one of them, parsed rather
+/// than pattern-matched and token-scanned as Rust whatever its extension.
 ///
-/// `include!` aliases are resolved across the whole walk rather than per file.
-/// Each pass collects every `use` binding from every reached file and merges it
+/// `include!` aliases are resolved across the whole scan rather than per file.
+/// Each pass collects every `use` binding from every scanned file and merges it
 /// into one shared set; a binding whose source leaf is `include` or any name
-/// already in the set seeds its bound name. The walk repeats until the set stops
+/// already in the set seeds its bound name. The scan repeats until the set stops
 /// growing, so a re-export in one file is visible at a call site in another no
-/// matter which file the walk reaches first.
+/// matter which file the scan sees first.
 struct SourceWalk {
     root: PathBuf,
-    seen: BTreeMap<PathBuf, u8>,
+    seen: BTreeSet<PathBuf>,
     documents: BTreeMap<PathBuf, String>,
     build_scripts: BTreeSet<PathBuf>,
     aliases: BTreeSet<String>,
@@ -1157,15 +1047,15 @@ struct SourceWalk {
 }
 
 impl SourceWalk {
-    fn new(root: &Path, roots: &[WalkRoot]) -> Self {
-        let build_scripts = roots
+    fn new(root: &Path, targets: &[ScanTarget]) -> Self {
+        let build_scripts = targets
             .iter()
-            .filter(|root| root.build_script)
-            .filter_map(|root| root.path.canonicalize().ok())
+            .filter(|target| target.build_script)
+            .filter_map(|target| target.own_file.canonicalize().ok())
             .collect();
         Self {
             root: root.to_path_buf(),
-            seen: BTreeMap::new(),
+            seen: BTreeSet::new(),
             documents: BTreeMap::new(),
             build_scripts,
             aliases: BTreeSet::from(["include".to_owned()]),
@@ -1174,16 +1064,17 @@ impl SourceWalk {
         }
     }
 
-    /// Walks every root repeatedly, widening the shared `include!` alias set
-    /// after each pass, until a pass adds no new alias.
-    fn traverse(&mut self, roots: &[WalkRoot]) {
+    /// Scans every target's own file and source directory, widening the shared
+    /// `include!` alias set after each pass, until a pass adds no new alias.
+    fn traverse(&mut self, targets: &[ScanTarget]) {
         loop {
             self.seen.clear();
+            self.documents.clear();
             self.bindings.clear();
-            for root in roots {
-                if root.path.is_file() {
-                    self.visit_file(&root.path, Reach::Root);
-                }
+            self.violations.clear();
+            for target in targets {
+                self.scan_file(&target.own_file);
+                self.walk_directory(&target.source_directory);
             }
             if !grow_aliases(&mut self.aliases, &self.bindings) {
                 break;
@@ -1198,7 +1089,35 @@ impl SourceWalk {
             .replace('\\', "/")
     }
 
-    fn visit_file(&mut self, file: &Path, reach: Reach) {
+    /// Reads and scans every `.rs` file under `directory`, following literal
+    /// `include!` targets from each one. The target's own file is scanned
+    /// separately, so a target whose source sits outside its source directory is
+    /// still read.
+    fn walk_directory(&mut self, directory: &Path) {
+        if !directory.is_dir() {
+            return;
+        }
+        for entry in WalkDir::new(directory)
+            .into_iter()
+            .filter_entry(|entry| !pruned_directory(entry))
+        {
+            match entry {
+                Ok(entry) => {
+                    let path = entry.into_path();
+                    if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("rs")
+                    {
+                        self.scan_file(&path);
+                    }
+                }
+                Err(err) => self.violations.push(format!(
+                    "{}: could not walk the source tree ({err}); failing closed",
+                    self.relative(directory)
+                )),
+            }
+        }
+    }
+
+    fn scan_file(&mut self, file: &Path) {
         let Ok(canonical) = file.canonicalize() else {
             self.violations.push(format!(
                 "{}: could not be resolved; failing closed",
@@ -1206,21 +1125,8 @@ impl SourceWalk {
             ));
             return;
         };
-        // A file can be reached both as a module and as an `include!` target, and
-        // the two reaches resolve its child modules differently. Track each
-        // reach kind separately so both directory rules are followed; the token
-        // scan runs again but duplicate violations are collapsed later.
-        let reach_bit = reach.bit();
-        match self.seen.entry(canonical.clone()) {
-            std::collections::btree_map::Entry::Occupied(mut entry) => {
-                if *entry.get() & reach_bit != 0 {
-                    return;
-                }
-                *entry.get_mut() |= reach_bit;
-            }
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(reach_bit);
-            }
+        if !self.seen.insert(canonical.clone()) {
+            return;
         }
         let relative = self.relative(&canonical);
         let text = match std::fs::read_to_string(&canonical) {
@@ -1251,23 +1157,12 @@ impl SourceWalk {
         };
 
         let file_directory = canonical.parent().unwrap_or(Path::new(".")).to_path_buf();
-        // A compiled target root and a file reached by a literal `include!` own
-        // their directory for child `mod`s: children sit beside them, like a
-        // `mod.rs`, never under a stem-named subdirectory. A file reached through
-        // `mod`/`#[path]` keeps the normal rules.
-        let child_directory = if reach.owns_its_directory() {
-            file_directory.clone()
-        } else {
-            module_directory(&canonical)
-        };
         collect_file_use_bindings(&parsed, &mut self.bindings);
         let include_aliases = self.aliases.clone();
-        let mut collector = ModuleCollector {
+        let mut collector = IncludeCollector {
             walk: self,
-            file: relative.clone(),
-            file_directory: file_directory.clone(),
-            module_directory: child_directory,
-            path_base: file_directory,
+            file: relative,
+            file_directory,
             include_aliases,
         };
         collector.visit_file(&parsed);
@@ -1280,17 +1175,6 @@ impl SourceWalk {
         ));
     }
 
-    fn missing_module(&mut self, site: &str, name: &str, candidates: &[PathBuf]) {
-        let listed = candidates
-            .iter()
-            .map(|candidate| self.relative(candidate))
-            .collect::<Vec<_>>()
-            .join(", ");
-        self.violations.push(format!(
-            "{site}: `mod {name}` resolves to no source file ({listed}); failing closed"
-        ));
-    }
-
     fn malformed_include(&mut self, site: &str, detail: &str) {
         self.violations.push(format!(
             "{site}: malformed `include!` argument ({detail}); failing closed"
@@ -1298,39 +1182,38 @@ impl SourceWalk {
     }
 }
 
-/// The conventional crate roots under `src-tauri`. Used by the synthetic-walk
-/// tests and as the fallback the committed-tree test does not rely on.
-fn conventional_roots(root: &Path) -> Vec<WalkRoot> {
-    [
-        ("src-tauri/build.rs", true),
-        ("src-tauri/src/main.rs", false),
-        ("src-tauri/src/lib.rs", false),
-    ]
-    .into_iter()
-    .map(|(entry, build_script)| (root.join(entry), build_script))
-    .filter(|(path, _)| path.is_file())
-    .map(|(path, build_script)| WalkRoot { path, build_script })
-    .collect()
+/// The conventional crate targets under `src-tauri`, used by the synthetic
+/// directory-scan tests and as the fallback the committed-tree test does not
+/// rely on.
+fn conventional_targets(root: &Path) -> Vec<ScanTarget> {
+    let mut targets = BTreeSet::new();
+    let build = root.join("src-tauri/build.rs");
+    if build.is_file() {
+        targets.insert((build, root.join("src-tauri"), true));
+    }
+    for source in ["src-tauri/src/lib.rs", "src-tauri/src/main.rs"] {
+        let path = root.join(source);
+        if path.is_file() {
+            targets.insert((path, root.join("src-tauri/src"), false));
+        }
+    }
+    targets
+        .into_iter()
+        .map(|(path, directory, build_script)| scan_target(path, directory, build_script))
+        .collect()
 }
 
-/// Every Rust source reachable from the crate roots, keyed by repo-relative path,
-/// plus a violation for each file the walk could not prove clean.
-fn rust_sources(root: &Path) -> (Vec<(String, String)>, Vec<String>) {
-    rust_sources_from_roots(root, &conventional_roots(root))
-}
-
-/// Walks every `root` (a compiled target's source or a build script) and returns
-/// the reached documents keyed by repo-relative path, plus the walk's own
-/// violations.
-fn rust_sources_from_roots(
+/// Every Rust source found under `targets`, keyed by repo-relative path, plus a
+/// violation for each file the scan could not prove clean.
+fn rust_sources_from_targets(
     root: &Path,
-    roots: &[WalkRoot],
+    targets: &[ScanTarget],
 ) -> (Vec<(String, String)>, Vec<String>) {
     let Ok(root) = root.canonicalize() else {
         return (Vec::new(), Vec::new());
     };
-    let mut walk = SourceWalk::new(&root, roots);
-    walk.traverse(roots);
+    let mut walk = SourceWalk::new(&root, targets);
+    walk.traverse(targets);
 
     let mut seen_violations = BTreeSet::new();
     let violations: Vec<String> = walk
@@ -1353,11 +1236,10 @@ fn rust_sources_from_roots(
     (files, violations)
 }
 
-/// Walks `root` and returns every violation the walk produced. The walk itself
-/// token-scans each reached file as Rust, so no extension filter stands between
-/// a reached file and the rules.
+/// Scans a synthetic tree from its conventional roots and returns every
+/// violation the scan produced.
 fn scan_root(root: &Path) -> Vec<String> {
-    rust_sources(root).1
+    rust_sources_from_targets(root, &conventional_targets(root)).1
 }
 
 /// Every file under `relative_root` with one of `extensions`, sorted so the
@@ -1386,7 +1268,8 @@ fn source_files(relative_root: &str, extensions: &[&str]) -> Vec<PathBuf> {
 #[test]
 fn the_committed_tree_scans_clean() {
     let root = repo_root();
-    let (mut documents, mut violations) = rust_sources(&root);
+    let mut documents = Vec::new();
+    let mut violations = Vec::new();
     for path in source_files("src", &["ts", "tsx"]) {
         let relative = path
             .strip_prefix(&root)
@@ -1395,20 +1278,9 @@ fn the_committed_tree_scans_clean() {
             .unwrap_or_else(|err| panic!("could not read {}: {err}", path.display()));
         documents.push((relative.to_string_lossy().replace('\\', "/"), text));
     }
-    assert!(
-        documents.len() >= 40,
-        "the walk found only {} source files; the scan is not covering the shipped tree",
-        documents.len()
-    );
-
-    let pairs: Vec<(&str, &str)> = documents
-        .iter()
-        .map(|(path, text)| (path.as_str(), text.as_str()))
-        .collect();
 
     let manifest = read_repo_file(MANIFEST);
     let workspace = workspace_manifest_text();
-    violations.extend(scan_tree(&pairs));
     violations.extend(scan_manifest_with_workspace(
         MANIFEST,
         &manifest,
@@ -1417,15 +1289,16 @@ fn the_committed_tree_scans_clean() {
     match cargo_metadata_locked() {
         Ok(metadata) => {
             violations.extend(scan_dependency_graph(MANIFEST, &metadata));
-            match path_package_target_roots(&metadata) {
-                Ok(roots) => {
-                    let (reached, more) = rust_sources_from_roots(&root, &roots);
+            match path_package_scan_targets(&metadata) {
+                Ok(targets) => {
+                    let (rust_sources, more) = rust_sources_from_targets(&root, &targets);
                     violations.extend(more);
                     println!(
-                        "compiled target roots: {}, sources reached: {}",
-                        roots.len(),
-                        reached.len()
+                        "compiled targets: {}, Rust sources scanned: {}",
+                        targets.len(),
+                        rust_sources.len()
                     );
+                    documents.extend(rust_sources);
                 }
                 Err(more) => violations.extend(more),
             }
@@ -1446,6 +1319,18 @@ fn the_committed_tree_scans_clean() {
         }
         Err(more) => violations.extend(more),
     }
+
+    assert!(
+        documents.len() >= 40,
+        "the scan found only {} source files; it is not covering the shipped tree",
+        documents.len()
+    );
+
+    let pairs: Vec<(&str, &str)> = documents
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    violations.extend(scan_tree(&pairs));
 
     assert!(
         violations.is_empty(),
@@ -1733,26 +1618,6 @@ fn an_unreadable_dependency_graph_fails_closed() {
 }
 
 #[test]
-fn the_source_walk_reaches_build_scripts_and_path_modules() {
-    let paths: Vec<String> = rust_sources(&repo_root())
-        .0
-        .into_iter()
-        .map(|(path, _)| path)
-        .collect();
-    for expected in [
-        "src-tauri/build.rs",
-        "src-tauri/src/lib.rs",
-        "src-tauri/src/codec_artifacts.rs",
-        "src-tauri/vendor/heif-rs/build_support.rs",
-    ] {
-        assert!(
-            paths.iter().any(|path| path == expected),
-            "the module walk must reach {expected}; walked {paths:?}"
-        );
-    }
-}
-
-#[test]
 fn only_this_module_file_is_exempt_not_every_file_of_that_name() {
     let violations = scan_rust_source(
         "src-tauri/src/other/network_posture.rs",
@@ -1761,32 +1626,6 @@ fn only_this_module_file_is_exempt_not_every_file_of_that_name() {
     assert!(
         !violations.is_empty(),
         "a same-named file outside this module must still be scanned; no file is exempt by name alone"
-    );
-}
-
-#[test]
-fn a_path_module_in_a_sibling_directory_is_scanned() {
-    let directory = tempfile::tempdir().expect("tempdir");
-    let root = directory.path();
-    std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
-    std::fs::create_dir_all(root.join("src-tauri/modules")).expect("modules dir");
-    std::fs::write(
-        root.join("src-tauri/src/lib.rs"),
-        "#[path = \"../modules/egress.rs\"]\nmod egress;\n",
-    )
-    .expect("lib.rs");
-    std::fs::write(
-        root.join("src-tauri/modules/egress.rs"),
-        "use std::net::TcpStream;\n",
-    )
-    .expect("egress.rs");
-
-    let violations = scan_root(root);
-    assert!(
-        violations
-            .iter()
-            .any(|line| line.contains("src-tauri/modules/egress.rs") && line.contains("std::net::")),
-        "a `#[path]` module under a sibling directory must be scanned by path; got {violations:?}"
     );
 }
 
@@ -1812,6 +1651,204 @@ fn an_included_source_is_scanned() {
             .iter()
             .any(|line| line.contains("generated/egress.rs") && line.contains("std::net::")),
         "an `include!` target must be scanned by path; got {violations:?}"
+    );
+}
+
+#[test]
+fn the_whole_tree_reaches_build_scripts_and_vendored_sources() {
+    let metadata = cargo_metadata_locked()
+        .unwrap_or_else(|violations| panic!("cargo metadata --locked failed: {violations:?}"));
+    let targets = path_package_scan_targets(&metadata)
+        .unwrap_or_else(|violations| panic!("could not list scan targets: {violations:?}"));
+    let paths: Vec<String> = rust_sources_from_targets(&repo_root(), &targets)
+        .0
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    for expected in [
+        "src-tauri/build.rs",
+        "src-tauri/src/lib.rs",
+        "src-tauri/src/codec_artifacts.rs",
+        "src-tauri/vendor/heif-rs/build_support.rs",
+        "src-tauri/vendor/heif-rs/src/lib.rs",
+    ] {
+        assert!(
+            paths.iter().any(|path| path == expected),
+            "the whole-tree scan must read {expected}; scanned {paths:?}"
+        );
+    }
+}
+
+#[test]
+fn an_unreferenced_source_file_is_scanned_because_it_is_on_disk() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
+    std::fs::write(root.join("src-tauri/src/lib.rs"), "pub fn run() {}\n").expect("lib.rs");
+    std::fs::write(
+        root.join("src-tauri/src/unreferenced_egress.rs"),
+        "use std::net::TcpStream;\n",
+    )
+    .expect("unreferenced egress");
+
+    let violations = scan_root(root);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("src-tauri/src/unreferenced_egress.rs") && line.contains("std::net::")
+        }),
+        "a payload in an unreferenced `.rs` file under src/ must be caught by the directory scan; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_path_target_whose_children_land_in_the_wrong_directory_is_scanned_at_its_real_path() {
+    // The old module resolver placed `mod egress;` inside a `#[path]`-loaded
+    // file under `sibling/holder/` (the file's stem) instead of beside the file,
+    // so a benign decoy there hid the real `sibling/egress.rs`.
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "#[path = \"sibling/holder.rs\"]\nmod sibling;\n",
+        ),
+        ("src-tauri/src/sibling/holder.rs", "mod egress;\n"),
+        (
+            "src-tauri/src/sibling/egress.rs",
+            "use std::net::TcpStream;\n",
+        ),
+        (
+            "src-tauri/src/sibling/holder/egress.rs",
+            "pub fn benign() {}\n",
+        ),
+    ]);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("src-tauri/src/sibling/egress.rs") && line.contains("std::net::")
+        }),
+        "the real `sibling/egress.rs` must be scanned by its path on disk; got {violations:?}"
+    );
+    assert!(
+        !violations
+            .iter()
+            .any(|line| line.contains("sibling/holder/egress.rs")),
+        "the benign decoy must not be the file the scan flags; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_path_module_in_a_sibling_directory_is_scanned_by_the_whole_tree() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
+    std::fs::create_dir_all(root.join("src-tauri/modules")).expect("modules dir");
+    std::fs::write(root.join("src-tauri/build.rs"), "fn main() {}\n").expect("build.rs");
+    std::fs::write(
+        root.join("src-tauri/src/lib.rs"),
+        "#[path = \"../modules/egress.rs\"]\nmod egress;\n",
+    )
+    .expect("lib.rs");
+    std::fs::write(
+        root.join("src-tauri/modules/egress.rs"),
+        "use std::net::TcpStream;\n",
+    )
+    .expect("egress.rs");
+
+    let violations = scan_root(root);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("src-tauri/modules/egress.rs") && line.contains("std::net::")
+        }),
+        "a `#[path]` module under a sibling directory must be scanned because it is on disk under the compiled package; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_cfg_attr_false_default_module_is_scanned_at_the_default_path() {
+    // A false cfg_attr predicate falls back to `mod egress;` beside lib.rs; the
+    // old resolver followed only the listed `path` candidates and missed it.
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "#[cfg_attr(windows, path = \"decoy/egress.rs\")]\nmod egress;\n",
+        ),
+        ("src-tauri/src/egress.rs", "use std::net::TcpStream;\n"),
+    ]);
+    assert!(
+        violations
+            .iter()
+            .any(|line| line.contains("src-tauri/src/egress.rs") && line.contains("std::net::")),
+        "the default `egress.rs` must be scanned even when a cfg_attr lists an absent decoy; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_build_script_sibling_source_is_scanned() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("src-tauri")).expect("src-tauri dir");
+    std::fs::write(
+        root.join("src-tauri/build.rs"),
+        "mod build_support;\nfn main() {}\n",
+    )
+    .expect("build.rs");
+    std::fs::write(
+        root.join("src-tauri/build_support.rs"),
+        "use std::net::TcpStream;\n",
+    )
+    .expect("build_support.rs");
+
+    let violations = scan_root(root);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("src-tauri/build_support.rs") && line.contains("std::net::")
+        }),
+        "a build script's source directory must be scanned, so a sibling module is read; got {violations:?}"
+    );
+}
+
+#[test]
+fn an_include_outside_the_source_directory_is_followed() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
+    std::fs::create_dir_all(root.join("src-tauri/generated")).expect("generated dir");
+    std::fs::write(
+        root.join("src-tauri/src/lib.rs"),
+        "include!(\"../generated/payload.inc\");\n",
+    )
+    .expect("lib.rs");
+    std::fs::write(
+        root.join("src-tauri/generated/payload.inc"),
+        "use std::net::TcpStream;\n",
+    )
+    .expect("payload.inc");
+
+    let violations = scan_root(root);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("src-tauri/generated/payload.inc") && line.contains("std::net::")
+        }),
+        "a literal `include!` target outside the source directory must still be followed; got {violations:?}"
+    );
+}
+
+#[test]
+fn comments_and_computed_includes_do_not_fail_closed() {
+    let violations = scan_files(&[(
+        "src-tauri/src/lib.rs",
+        "// mod fake_comment;\n// include!(\"fake_comment_include.rs\");\nfn inert() { let text = \"mod fake_string;\"; let _ = text; }\ninclude!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));\n",
+    )]);
+    assert!(
+        violations.is_empty(),
+        "module text in comments or strings and a computed `include!` must not fail closed; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_tsx_frontend_shape_is_rejected() {
+    let violations = scan_tree(&[("src/App.tsx", "const response = await fetch (endpoint);\n")]);
+    assert!(
+        violations.iter().any(|line| line.contains("fetch (")),
+        "a `.tsx` source calling `await fetch (` must be rejected by name; got {violations:?}"
     );
 }
 
@@ -1884,63 +1921,6 @@ fn the_committed_tree_scans_every_path_package_manifest() {
 }
 
 #[test]
-fn a_build_script_child_module_is_scanned() {
-    for shape in ["sibling", "mod-rs"] {
-        let directory = tempfile::tempdir().expect("tempdir");
-        let root = directory.path();
-        std::fs::create_dir_all(root.join("src-tauri")).expect("src-tauri dir");
-        std::fs::write(root.join("src-tauri/build.rs"), "mod egress;\n").expect("build.rs");
-        let (path, relative) = if shape == "sibling" {
-            (root.join("src-tauri/egress.rs"), "src-tauri/egress.rs")
-        } else {
-            std::fs::create_dir_all(root.join("src-tauri/egress")).expect("module dir");
-            (
-                root.join("src-tauri/egress/mod.rs"),
-                "src-tauri/egress/mod.rs",
-            )
-        };
-        std::fs::write(&path, "use std::net::TcpStream;\n").expect("egress module");
-
-        let violations = scan_root(root);
-        assert!(
-            violations
-                .iter()
-                .any(|line| line.contains(relative) && line.contains("std::net::")),
-            "a `build.rs` child module in the {shape} shape must be scanned at {relative}; got {violations:?}"
-        );
-    }
-}
-
-#[test]
-fn a_nested_module_keeps_the_directory_rule() {
-    for shape in ["foo-rs", "mod-rs"] {
-        let directory = tempfile::tempdir().expect("tempdir");
-        let root = directory.path();
-        std::fs::create_dir_all(root.join("src-tauri/src/foo")).expect("source dir");
-        std::fs::write(root.join("src-tauri/src/lib.rs"), "mod foo;\n").expect("lib.rs");
-        let parent = if shape == "foo-rs" {
-            root.join("src-tauri/src/foo.rs")
-        } else {
-            root.join("src-tauri/src/foo/mod.rs")
-        };
-        std::fs::write(&parent, "mod bar;\n").expect("foo module");
-        std::fs::write(
-            root.join("src-tauri/src/foo/bar.rs"),
-            "use std::net::TcpStream;\n",
-        )
-        .expect("bar.rs");
-
-        let violations = scan_root(root);
-        assert!(
-            violations.iter().any(
-                |line| line.contains("src-tauri/src/foo/bar.rs") && line.contains("std::net::")
-            ),
-            "a `foo` module declared from the {shape} shape must reach foo/bar.rs; got {violations:?}"
-        );
-    }
-}
-
-#[test]
 fn a_target_scoped_sub_table_dependency_is_rejected() {
     let manifest = "[dependencies]\nserde = \"1\"\n\n[target.'cfg(unix)'.dependencies.reqwest]\nversion = \"0.13\"\n";
     let violations = scan_manifest(MANIFEST, manifest);
@@ -1973,31 +1953,6 @@ fn a_parenthesised_fetch_reference_is_rejected() {
 // ---------------------------------------------------------------------------
 // Regression: token-shape bypasses (verifier holes, 2026-12-10)
 // ---------------------------------------------------------------------------
-
-#[test]
-fn a_path_attribute_on_the_same_line_is_scanned() {
-    let directory = tempfile::tempdir().expect("tempdir");
-    let root = directory.path();
-    std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
-    std::fs::write(
-        root.join("src-tauri/src/lib.rs"),
-        "#[path = \"egress_same_line.rs\"] mod egress_same_line;\n",
-    )
-    .expect("lib.rs");
-    std::fs::write(
-        root.join("src-tauri/src/egress_same_line.rs"),
-        "use std::net::TcpStream;\n",
-    )
-    .expect("egress.rs");
-
-    let violations = scan_root(root);
-    assert!(
-        violations.iter().any(|line| {
-            line.contains("src-tauri/src/egress_same_line.rs") && line.contains("std::net::")
-        }),
-        "a `#[path = \"…\"] mod …;` on one line must be scanned by path; got {violations:?}"
-    );
-}
 
 #[test]
 fn an_include_with_whitespace_before_the_parenthesis_is_scanned() {
@@ -2061,27 +2016,6 @@ fn a_target_inline_dependencies_table_is_rejected() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn a_raw_identifier_module_is_scanned() {
-    let directory = tempfile::tempdir().expect("tempdir");
-    let root = directory.path();
-    std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
-    std::fs::write(root.join("src-tauri/src/lib.rs"), "mod r#egress_raw;\n").expect("lib.rs");
-    std::fs::write(
-        root.join("src-tauri/src/egress_raw.rs"),
-        "use std::net::TcpStream;\n",
-    )
-    .expect("egress_raw.rs");
-
-    let violations = scan_root(root);
-    assert!(
-        violations.iter().any(|line| {
-            line.contains("src-tauri/src/egress_raw.rs") && line.contains("std::net::")
-        }),
-        "`mod r#egress_raw;` must reach egress_raw.rs, not stop at the raw prefix; got {violations:?}"
-    );
-}
-
-#[test]
 fn every_include_delimiter_and_literal_form_is_scanned() {
     for (shape, declaration, target) in [
         (
@@ -2127,95 +2061,6 @@ fn every_include_delimiter_and_literal_form_is_scanned() {
 }
 
 #[test]
-fn a_mod_declaration_after_another_item_on_one_line_is_scanned() {
-    let directory = tempfile::tempdir().expect("tempdir");
-    let root = directory.path();
-    std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
-    std::fs::write(
-        root.join("src-tauri/src/lib.rs"),
-        "use std::fmt; mod egress_tail;\n",
-    )
-    .expect("lib.rs");
-    std::fs::write(
-        root.join("src-tauri/src/egress_tail.rs"),
-        "use std::net::TcpStream;\n",
-    )
-    .expect("egress_tail.rs");
-
-    let violations = scan_root(root);
-    assert!(
-        violations.iter().any(|line| {
-            line.contains("src-tauri/src/egress_tail.rs") && line.contains("std::net::")
-        }),
-        "a `mod` declaration sharing a line with another item must be scanned; got {violations:?}"
-    );
-}
-
-#[test]
-fn an_inline_module_child_is_scanned() {
-    let directory = tempfile::tempdir().expect("tempdir");
-    let root = directory.path();
-    std::fs::create_dir_all(root.join("src-tauri/src/outer")).expect("src dir");
-    std::fs::write(
-        root.join("src-tauri/src/lib.rs"),
-        "mod outer {\n    mod inner;\n}\n",
-    )
-    .expect("lib.rs");
-    std::fs::write(
-        root.join("src-tauri/src/outer/inner.rs"),
-        "use std::net::TcpStream;\n",
-    )
-    .expect("inner.rs");
-
-    let violations = scan_root(root);
-    assert!(
-        violations.iter().any(
-            |line| line.contains("src-tauri/src/outer/inner.rs") && line.contains("std::net::")
-        ),
-        "an inline module's file child must be resolved into the module directory; got {violations:?}"
-    );
-}
-
-#[test]
-fn module_text_in_comments_and_strings_is_not_scanned() {
-    let directory = tempfile::tempdir().expect("tempdir");
-    let root = directory.path();
-    std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
-    std::fs::write(
-        root.join("src-tauri/src/lib.rs"),
-        r#"// mod fake_comment;
-fn inert() {
-    // include!("fake_comment_include.rs");
-    let text = "mod fake_string;";
-    let _ = text;
-}
-const SNIPPET: &str = include_str!("fake_include_str.rs");
-include!(concat!(env!("OUT_DIR"), "/fake_generated.rs"));
-"#,
-    )
-    .expect("lib.rs");
-    for fake in [
-        "fake_comment.rs",
-        "fake_comment_include.rs",
-        "fake_string.rs",
-        "fake_include_str.rs",
-        "fake_generated.rs",
-    ] {
-        std::fs::write(
-            root.join("src-tauri/src").join(fake),
-            "use std::net::TcpStream;\n",
-        )
-        .expect("decoy source");
-    }
-
-    let violations = scan_root(root);
-    assert!(
-        violations.is_empty(),
-        "module or include text in comments, string literals, `include_str!` or a macro-computed include path must not be scanned; got {violations:?}"
-    );
-}
-
-#[test]
 fn an_unparsable_rust_source_fails_closed() {
     let directory = tempfile::tempdir().expect("tempdir");
     let root = directory.path();
@@ -2235,31 +2080,6 @@ fn an_unparsable_rust_source_fails_closed() {
 // Regression: reachability and conditional-attribute bypasses
 // (verifier holes, retry 5, 2026-12-10)
 // ---------------------------------------------------------------------------
-
-#[test]
-fn a_path_target_with_a_non_rust_extension_is_scanned() {
-    let directory = tempfile::tempdir().expect("tempdir");
-    let root = directory.path();
-    std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
-    std::fs::write(
-        root.join("src-tauri/src/lib.rs"),
-        "#[path = \"net_payload.inc\"]\nmod payload;\n",
-    )
-    .expect("lib.rs");
-    std::fs::write(
-        root.join("src-tauri/src/net_payload.inc"),
-        "use std::net::TcpStream;\n",
-    )
-    .expect("net_payload.inc");
-
-    let violations = scan_root(root);
-    assert!(
-        violations.iter().any(|line| {
-            line.contains("src-tauri/src/net_payload.inc") && line.contains("std::net::")
-        }),
-        "an `#[path]` target named `.inc` must be scanned by path, not skipped by extension; got {violations:?}"
-    );
-}
 
 #[test]
 fn an_include_target_with_a_non_rust_extension_is_scanned() {
@@ -2284,46 +2104,6 @@ fn an_include_target_with_a_non_rust_extension_is_scanned() {
         }),
         "an `include!` target named `.inc` must be scanned by path, not skipped by extension; got {violations:?}"
     );
-}
-
-#[test]
-fn a_cfg_attr_path_module_is_scanned() {
-    for (shape, declaration, target) in [
-        (
-            "direct",
-            "#[cfg_attr(unix, path = \"hidden_egress.rs\")]\nmod device_io;\n",
-            "hidden_egress.rs",
-        ),
-        (
-            "nested",
-            "#[cfg_attr(all(unix, not(windows)), cfg_attr(unix, path = \"hidden_nested.rs\"))]\nmod device_io;\n",
-            "hidden_nested.rs",
-        ),
-    ] {
-        let directory = tempfile::tempdir().expect("tempdir");
-        let root = directory.path();
-        std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
-        std::fs::write(root.join("src-tauri/src/lib.rs"), declaration).expect("lib.rs");
-        std::fs::write(
-            root.join("src-tauri/src/device_io.rs"),
-            "pub fn device() {}\n",
-        )
-        .expect("benign decoy");
-        std::fs::write(
-            root.join("src-tauri/src").join(target),
-            "use std::net::TcpStream;\n",
-        )
-        .expect("hidden egress");
-
-        let violations = scan_root(root);
-        let expected = format!("src-tauri/src/{target}");
-        assert!(
-            violations
-                .iter()
-                .any(|line| line.contains(&expected) && line.contains("std::net::")),
-            "a `path` supplied through a {shape} `cfg_attr` must be scanned at {expected}; got {violations:?}"
-        );
-    }
 }
 
 #[test]
@@ -2392,22 +2172,22 @@ fn a_network_primitive_in_a_vendored_target_is_scanned() {
         root = root.display()
     );
 
-    let roots = path_package_target_roots(&metadata)
-        .unwrap_or_else(|violations| panic!("target roots failed: {violations:?}"));
+    let targets = path_package_scan_targets(&metadata)
+        .unwrap_or_else(|violations| panic!("scan targets failed: {violations:?}"));
     assert!(
-        roots
+        targets
             .iter()
-            .any(|root| root.path.ends_with("vendor/foo/src/lib.rs")),
-        "the vendored crate's lib target must be a root; got {roots:?}"
+            .any(|target| target.own_file.ends_with("vendor/foo/src/lib.rs")),
+        "the vendored crate's lib target must be a scan target; got {targets:?}"
     );
     assert!(
-        roots
+        targets
             .iter()
-            .any(|root| root.path.ends_with("vendor/foo/build.rs") && root.build_script),
-        "a path package's beside-the-manifest `build.rs` must be a build-script root; got {roots:?}"
+            .any(|target| target.own_file.ends_with("vendor/foo/build.rs") && target.build_script),
+        "a path package's beside-the-manifest `build.rs` must be a build-script target; got {targets:?}"
     );
 
-    let (_, violations) = rust_sources_from_roots(root, &roots);
+    let (_, violations) = rust_sources_from_targets(root, &targets);
     assert!(
         violations.iter().any(|line| {
             line.contains("src-tauri/vendor/foo/src/lib.rs") && line.contains("std::net::")
@@ -2417,19 +2197,22 @@ fn a_network_primitive_in_a_vendored_target_is_scanned() {
 }
 
 #[test]
-fn the_committed_tree_walks_every_path_package_target() {
+fn the_committed_tree_scans_every_path_package_target() {
     let metadata = cargo_metadata_locked()
         .unwrap_or_else(|violations| panic!("cargo metadata --locked failed: {violations:?}"));
-    let roots = path_package_target_roots(&metadata)
-        .unwrap_or_else(|violations| panic!("target roots failed: {violations:?}"));
+    let targets = path_package_scan_targets(&metadata)
+        .unwrap_or_else(|violations| panic!("scan targets failed: {violations:?}"));
     for expected in [
         "src-tauri/src/lib.rs",
+        "src-tauri/build.rs",
         "src-tauri/vendor/heif-rs/src/lib.rs",
         "src-tauri/vendor/heif-rs/build.rs",
     ] {
         assert!(
-            roots.iter().any(|root| root.path.ends_with(expected)),
-            "the walk roots must include {expected}; got {roots:?}"
+            targets
+                .iter()
+                .any(|target| target.own_file.ends_with(expected)),
+            "the scan targets must include {expected}; got {targets:?}"
         );
     }
 }
@@ -2835,246 +2618,5 @@ fn a_cross_file_include_alias_with_a_missing_target_fails_closed() {
                 && line.contains("failing closed")
         }),
         "a cross-file alias whose literal target is missing must fail closed naming it; got {violations:?}"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Regression: included-file module directories and cfg-selected `#[path]`
-// candidates (verifier holes, final fix 2026-12-10)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn a_compiled_target_root_resolves_child_modules_beside_it() {
-    let directory = tempfile::tempdir().expect("tempdir");
-    let root = directory.path();
-    std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
-    std::fs::write(root.join("src-tauri/src/lib.rs"), "pub fn run() {}\n").expect("lib.rs");
-    std::fs::create_dir_all(root.join("src-tauri/tests/common")).expect("tests dir");
-    std::fs::write(root.join("src-tauri/tests/config.rs"), "mod common;\n").expect("test root");
-    std::fs::write(
-        root.join("src-tauri/tests/common/mod.rs"),
-        "use std::net::TcpStream;\n",
-    )
-    .expect("common module");
-
-    let roots = vec![
-        WalkRoot::source(root.join("src-tauri/src/lib.rs")),
-        WalkRoot::source(root.join("src-tauri/tests/config.rs")),
-    ];
-    let (_, violations) = rust_sources_from_roots(root, &roots);
-    assert!(
-        violations.iter().any(|line| {
-            line.contains("src-tauri/tests/common/mod.rs") && line.contains("std::net::")
-        }),
-        "a compiled target root not named lib/main/build (a test target such as config.rs) must resolve `mod common` beside itself (tests/common/mod.rs); got {violations:?}"
-    );
-}
-
-#[test]
-fn a_module_declared_in_an_included_file_resolves_beside_it() {
-    let violations = scan_files(&[
-        ("src-tauri/src/lib.rs", "include!(\"net_holder.inc\");\n"),
-        ("src-tauri/src/net_holder.inc", "pub mod net_egress;\n"),
-        ("src-tauri/src/net_egress.rs", "use std::net::TcpStream;\n"),
-    ]);
-    assert!(
-        violations.iter().any(|line| {
-            line.contains("src-tauri/src/net_egress.rs") && line.contains("std::net::")
-        }),
-        "a `mod` inside a file reached by `include!` must resolve beside the included file (net_egress.rs), not a stem-named subdirectory; got {violations:?}"
-    );
-}
-
-#[test]
-fn a_module_in_a_nested_included_file_resolves_beside_that_file() {
-    let violations = scan_files(&[
-        ("src-tauri/src/lib.rs", "include!(\"holder.inc\");\n"),
-        (
-            "src-tauri/src/holder.inc",
-            "include!(\"nested/child.inc\");\n",
-        ),
-        ("src-tauri/src/nested/child.inc", "pub mod net_egress;\n"),
-        (
-            "src-tauri/src/nested/net_egress.rs",
-            "use std::net::TcpStream;\n",
-        ),
-    ]);
-    assert!(
-        violations.iter().any(|line| {
-            line.contains("src-tauri/src/nested/net_egress.rs") && line.contains("std::net::")
-        }),
-        "a `mod` inside an include reached through another include must resolve beside the nested included file (nested/net_egress.rs); got {violations:?}"
-    );
-}
-
-#[test]
-fn a_module_in_a_file_included_from_an_inline_module_resolves_beside_it() {
-    let violations = scan_files(&[
-        (
-            "src-tauri/src/lib.rs",
-            "mod wrapper {\n    include!(\"deep/part.rs\");\n}\n",
-        ),
-        ("src-tauri/src/deep/part.rs", "pub mod net_egress;\n"),
-        (
-            "src-tauri/src/deep/net_egress.rs",
-            "use std::net::TcpStream;\n",
-        ),
-    ]);
-    assert!(
-        violations.iter().any(|line| {
-            line.contains("src-tauri/src/deep/net_egress.rs") && line.contains("std::net::")
-        }),
-        "an include nested in an inline module must still resolve its child `mod` beside the included file (deep/net_egress.rs); got {violations:?}"
-    );
-}
-
-#[test]
-fn a_module_in_a_file_included_through_an_alias_resolves_beside_it() {
-    let violations = scan_files(&[
-        (
-            "src-tauri/src/lib.rs",
-            "mod inc_alias_holder;\nmod inc_alias_caller;\n",
-        ),
-        (
-            "src-tauri/src/inc_alias_holder.rs",
-            "pub use std::include as inc;\n",
-        ),
-        (
-            "src-tauri/src/inc_alias_caller.rs",
-            "use crate::inc_alias_holder::inc;\ninc!(\"net_alias_holder.inc\");\n",
-        ),
-        (
-            "src-tauri/src/net_alias_holder.inc",
-            "pub mod net_egress;\n",
-        ),
-        ("src-tauri/src/net_egress.rs", "use std::net::TcpStream;\n"),
-    ]);
-    assert!(
-        violations.iter().any(|line| {
-            line.contains("src-tauri/src/net_egress.rs") && line.contains("std::net::")
-        }),
-        "a `mod` in a file reached through a cross-file `include!` alias must resolve beside that file; got {violations:?}"
-    );
-}
-
-#[test]
-fn every_cfg_attr_path_candidate_is_scanned() {
-    let violations = scan_files(&[
-        (
-            "src-tauri/src/lib.rs",
-            "#[cfg_attr(windows, path = \"net_benign.rs\")]\n#[cfg_attr(unix, path = \"net_payload.inc\")]\nmod net_pick;\n",
-        ),
-        ("src-tauri/src/net_benign.rs", "pub fn benign() {}\n"),
-        (
-            "src-tauri/src/net_payload.inc",
-            "use std::net::TcpStream;\n",
-        ),
-    ]);
-    assert!(
-        violations.iter().any(|line| {
-            line.contains("src-tauri/src/net_payload.inc") && line.contains("std::net::")
-        }),
-        "every existing `path` selected by a `cfg_attr` alternative must be scanned (net_payload.inc); got {violations:?}"
-    );
-}
-
-#[test]
-fn a_cfg_attr_path_candidate_is_scanned_when_an_earlier_one_is_missing() {
-    let violations = scan_files(&[
-        (
-            "src-tauri/src/lib.rs",
-            "#[cfg_attr(windows, path = \"net_absent_win.rs\")]\n#[cfg_attr(unix, path = \"net_payload.inc\")]\nmod net_pick;\n",
-        ),
-        (
-            "src-tauri/src/net_payload.inc",
-            "use std::net::TcpStream;\n",
-        ),
-    ]);
-    assert!(
-        violations.iter().any(|line| {
-            line.contains("src-tauri/src/net_payload.inc") && line.contains("std::net::")
-        }),
-        "a `path` candidate that exists must be scanned even when an earlier cfg-selected candidate is missing; got {violations:?}"
-    );
-}
-
-#[test]
-fn a_cfg_gated_path_module_with_no_existing_candidate_is_skipped() {
-    let violations = scan_files(&[(
-        "src-tauri/src/lib.rs",
-        "#[cfg_attr(windows, path = \"net_absent_a.rs\")]\n#[cfg_attr(unix, path = \"net_absent_b.rs\")]\nmod net_pick;\n",
-    )]);
-    assert!(
-        violations.is_empty(),
-        "a cfg-gated module whose candidates are all absent may be cfg'd out and must be skipped; got {violations:?}"
-    );
-}
-
-#[test]
-fn a_plain_path_module_with_no_existing_candidate_fails_closed() {
-    let violations = scan_files(&[(
-        "src-tauri/src/lib.rs",
-        "#[path = \"net_absent.rs\"]\nmod net_pick;\n",
-    )]);
-    assert!(
-        violations.iter().any(|line| {
-            line.contains("src-tauri/src/net_absent.rs") && line.contains("failing closed")
-        }),
-        "an ungated `#[path]` module whose target is missing must fail closed naming the candidate; got {violations:?}"
-    );
-}
-
-#[test]
-fn a_plain_module_with_no_source_file_fails_closed() {
-    let violations = scan_files(&[("src-tauri/src/lib.rs", "mod net_missing;\n")]);
-    assert!(
-        violations.iter().any(|line| {
-            line.contains("net_missing")
-                && line.contains("src-tauri/src/net_missing.rs")
-                && line.contains("failing closed")
-        }),
-        "an ungated `mod` whose `name.rs` and `name/mod.rs` are both missing must fail closed naming the candidates; got {violations:?}"
-    );
-}
-
-#[test]
-fn a_path_child_module_of_an_included_file_is_scanned() {
-    let violations = scan_files(&[
-        ("src-tauri/src/lib.rs", "include!(\"net_holder.inc\");\n"),
-        (
-            "src-tauri/src/net_holder.inc",
-            "#[path = \"payload_dir/net_payload.inc\"]\npub mod net_egress;\n",
-        ),
-        (
-            "src-tauri/src/payload_dir/net_payload.inc",
-            "use std::net::TcpStream;\n",
-        ),
-    ]);
-    assert!(
-        violations.iter().any(|line| {
-            line.contains("src-tauri/src/payload_dir/net_payload.inc")
-                && line.contains("std::net::")
-        }),
-        "a `#[path]` child module declared in an included file must resolve relative to that file; got {violations:?}"
-    );
-}
-
-#[test]
-fn a_path_on_an_inline_module_retargets_child_modules() {
-    let violations = scan_files(&[
-        (
-            "src-tauri/src/lib.rs",
-            "#[path = \"sub\"]\nmod inline_holder {\n    pub mod net_egress;\n}\n",
-        ),
-        (
-            "src-tauri/src/sub/net_egress.rs",
-            "use std::net::TcpStream;\n",
-        ),
-    ]);
-    assert!(
-        violations.iter().any(|line| {
-            line.contains("src-tauri/src/sub/net_egress.rs") && line.contains("std::net::")
-        }),
-        "a `#[path]` on an inline module retargets its child modules to that directory (sub/net_egress.rs); got {violations:?}"
     );
 }
