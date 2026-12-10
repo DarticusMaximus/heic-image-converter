@@ -31,7 +31,11 @@
 //!   read and fails closed. Files are deduplicated by
 //!   canonical path. A reached file that cannot be read or parsed, and a literal
 //!   `include!` whose target does not exist, fail the gate rather than being
-//!   skipped. Not covered: code produced by macro expansion (a `macro_rules!`
+//!   skipped. `include!` is parsed as a comma-separated literal list, so an
+//!   optional trailing comma is followed. A list that yields zero or several
+//!   literals, or a string literal followed by tokens that are not a list, is
+//!   malformed and fails closed rather than being skipped.
+//!   Not covered: code produced by macro expansion (a `macro_rules!`
 //!   body that emits `mod`/`include!`, or a build-script-written file), and an
 //!   `include!` whose argument is computed (`concat!`, `env!`, …) rather than a
 //!   string literal. Source the static parse cannot name is source this tripwire
@@ -61,6 +65,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use syn::ext::IdentExt;
+use syn::parse::Parser;
+use syn::punctuated::Punctuated;
 use syn::visit::Visit;
 use toml::Value;
 use walkdir::WalkDir;
@@ -941,6 +947,7 @@ fn collect_use_bindings(tree: &syn::UseTree, bindings: &mut Vec<(String, String)
 /// resolves it.
 struct ModuleCollector<'a> {
     walk: &'a mut SourceWalk,
+    file: String,
     file_directory: PathBuf,
     module_directory: PathBuf,
     path_base: PathBuf,
@@ -985,17 +992,68 @@ impl<'ast> Visit<'ast> for ModuleCollector<'_> {
             .as_deref()
             .is_some_and(|name| self.include_aliases.contains(name))
         {
-            if let Ok(literal) = syn::parse2::<syn::LitStr>(invocation.tokens.clone()) {
-                let candidate = self.file_directory.join(literal.value());
+            self.collect_include(invocation);
+        }
+        syn::visit::visit_macro(self, invocation);
+    }
+}
+
+impl ModuleCollector<'_> {
+    /// Resolves one `include!` invocation's literal target. The argument is
+    /// parsed as a comma-separated literal list rather than a single literal, so
+    /// an optional trailing comma — `include!("x",)`, and the bracket and brace
+    /// forms — still yields the target instead of silently falling through. A
+    /// list that parses to zero or several literals, or a string literal
+    /// followed by tokens that are not a list, is a malformed include and fails
+    /// closed: a literal include the walk cannot read is source it cannot prove
+    /// clean. A first token that is not a string literal is a computed include
+    /// (`concat!`, `env!`, …), which the module tour states is out of scope.
+    fn collect_include(&mut self, invocation: &syn::Macro) {
+        match Punctuated::<syn::LitStr, syn::Token![,]>::parse_terminated
+            .parse2(invocation.tokens.clone())
+        {
+            Ok(literals) if literals.len() == 1 => {
+                let candidate = self.file_directory.join(literals[0].value());
                 if candidate.is_file() {
                     self.walk.visit_file(&candidate);
                 } else {
                     self.walk.missing_include(&candidate);
                 }
             }
+            Ok(literals) => self.walk.malformed_include(
+                &self.file,
+                &format!("literal argument list of {} items", literals.len()),
+            ),
+            Err(_) => {
+                if begins_with_string_literal(invocation) {
+                    self.walk.malformed_include(
+                        &self.file,
+                        "a string literal followed by tokens that are not a literal list",
+                    );
+                }
+            }
         }
-        syn::visit::visit_macro(self, invocation);
     }
+}
+
+/// Whether an `include!` token stream opens with a string literal. Consulted
+/// only after the literal-list parse fails, to tell a malformed literal include
+/// from a computed one: `concat!(…)`, `env!(…)` and an identifier all open with
+/// something else and stay skipped as documented.
+struct LeadingStringLiteral(bool);
+
+impl syn::parse::Parse for LeadingStringLiteral {
+    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        let leading = input.peek(syn::LitStr);
+        input.step(|_| Ok(((), syn::buffer::Cursor::empty())))?;
+        Ok(Self(leading))
+    }
+}
+
+fn begins_with_string_literal(invocation: &syn::Macro) -> bool {
+    syn::parse2::<LeadingStringLiteral>(invocation.tokens.clone())
+        .map(|probe| probe.0)
+        .unwrap_or(false)
 }
 
 /// Every Rust source reachable from the walk's roots, parsed rather than
@@ -1106,6 +1164,7 @@ impl SourceWalk {
         let include_aliases = self.aliases.clone();
         let mut collector = ModuleCollector {
             walk: self,
+            file: relative.clone(),
             file_directory: file_directory.clone(),
             module_directory: child_directory,
             path_base: file_directory,
@@ -1118,6 +1177,12 @@ impl SourceWalk {
         self.violations.push(format!(
             "{}: literal `include!` target does not exist; failing closed",
             self.relative(target)
+        ));
+    }
+
+    fn malformed_include(&mut self, site: &str, detail: &str) {
+        self.violations.push(format!(
+            "{site}: malformed `include!` argument ({detail}); failing closed"
         ));
     }
 }
@@ -2561,6 +2626,78 @@ fn an_include_reached_through_an_extern_crate_rename_is_followed() {
     assert_payload_named(
         &violations,
         "`extern crate std as s; s::include!(…)` matched by its last path segment",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Regression: trailing-comma and malformed `include!` argument lists
+// (verifier hole, final targeted fix 2026-12-10)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_trailing_comma_in_an_include_literal_list_is_still_followed() {
+    for (shape, declaration, target) in [
+        (
+            "paren",
+            "include!(\"egress_trailing_paren.rs\",);\n",
+            "egress_trailing_paren.rs",
+        ),
+        (
+            "bracket",
+            "include![\"egress_trailing_bracket.rs\",];\n",
+            "egress_trailing_bracket.rs",
+        ),
+        (
+            "brace",
+            "include! {\"egress_trailing_brace.rs\",}\n",
+            "egress_trailing_brace.rs",
+        ),
+        (
+            "qualified",
+            "std::include!(\"egress_trailing_qualified.rs\",);\n",
+            "egress_trailing_qualified.rs",
+        ),
+        (
+            "raw string with a trailing comma",
+            "include!(r#\"egress_trailing_raw.rs\"#,);\n",
+            "egress_trailing_raw.rs",
+        ),
+    ] {
+        let violations = scan_include_declaration(declaration, target);
+        let expected = format!("src-tauri/src/{target}");
+        assert!(
+            violations
+                .iter()
+                .any(|line| line.contains(&expected) && line.contains("std::net::")),
+            "an `include!` with a trailing comma written with {shape} delimiters must reach {expected}; got {violations:?}"
+        );
+    }
+}
+
+#[test]
+fn a_malformed_multi_literal_include_fails_closed_naming_the_site() {
+    let violations = scan_files(&[(
+        "src-tauri/src/lib.rs",
+        "include!(\"egress_first.rs\", \"egress_second.rs\");\n",
+    )]);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("src-tauri/src/lib.rs")
+                && line.contains("malformed `include!`")
+                && line.contains("failing closed")
+        }),
+        "an `include!` with more than one literal argument must fail closed naming the site; got {violations:?}"
+    );
+}
+
+#[test]
+fn an_escaped_include_path_is_unescaped_before_resolution() {
+    let violations = scan_include_declaration("include!(\"\\u{78}.inc\",);\n", "x.inc");
+    assert!(
+        violations
+            .iter()
+            .any(|line| line.contains("src-tauri/src/x.inc") && line.contains("std::net::")),
+        "an escaped include path must resolve to the unescaped file `x.inc` and be scanned; got {violations:?}"
     );
 }
 
