@@ -19,7 +19,18 @@
 //!   walk reaches through `mod` (inline or file-backed), `#[path]` (including a
 //!   `path` nested in `cfg_attr`), or a literal `include!` is read, parsed with
 //!   `syn` and token-scanned as Rust **regardless of its file extension**, so an
-//!   `#[path = "payload.inc"]` target is covered. `include!` is recognised by
+//!   `#[path = "payload.inc"]` target is covered. Child modules are resolved
+//!   the way rustc resolves them: beside a crate root or a `mod.rs`, under a
+//!   stem-named directory for an ordinary `foo.rs`, beside the included file for
+//!   a file reached by `include!` (an included file owns its directory, whatever
+//!   its extension or nesting depth), and under the literal path for a `#[path]`
+//!   on an inline module. Every `path` a declaration carries — direct or nested
+//!   in `cfg_attr`, including several cfg-selected alternatives — is followed
+//!   when it exists, because the configuration is not evaluated; the default
+//!   location is followed too, since a false predicate falls back to it. An
+//!   ungated `mod` that resolves to no source file fails closed naming the
+//!   candidates; one carrying `#[cfg]`/`#[cfg_attr]` may have been compiled out
+//!   and is skipped. `include!` is recognised by
 //!   the last segment of its path, so `std::include!` and `::std::include!` are
 //!   followed too, and a `use ...::include as alias;` binding marks `alias!` the
 //!   same way. Alias resolution is global across the walk: every `use`/`pub use`
@@ -29,7 +40,9 @@
 //!   deliberately over-approximating and does not resolve module paths; the
 //!   worst case is a user macro named like an alias whose literal argument is
 //!   read and fails closed. Files are deduplicated by
-//!   canonical path. A reached file that cannot be read or parsed, and a literal
+//!   canonical path and reach kind, so a file reached both as a module and as an
+//!   `include!` target is walked under both directory rules. A reached file that
+//!   cannot be read or parsed, and a literal
 //!   `include!` whose target does not exist, fail the gate rather than being
 //!   skipped. `include!` is parsed as a comma-separated literal list, so an
 //!   optional trailing comma is followed. A list that yields zero or several
@@ -822,40 +835,82 @@ fn path_package_target_roots(metadata_json: &str) -> Result<Vec<WalkRoot>, Vec<S
 // Source walk
 // ---------------------------------------------------------------------------
 
-/// The literal in a `#[path = "…"]` attribute, including one supplied through
-/// `cfg_attr` (`#[cfg_attr(unix, path = "x.rs")]`). `syn` hands the attribute
-/// back as a structured meta tree, so neither quote style nor spacing can hide
-/// it, and a nested `cfg_attr` is descended rather than left unread.
-fn path_attribute(attributes: &[syn::Attribute]) -> Option<String> {
-    attributes
-        .iter()
-        .find_map(|attribute| meta_path_value(&attribute.meta))
+/// Every literal in a `#[path = "…"]` attribute, including any supplied through
+/// `cfg_attr` (`#[cfg_attr(unix, path = "x.rs")]`), returned as a list rather
+/// than a single value. `syn` hands the attribute back as a structured meta tree,
+/// so neither quote style nor spacing can hide it, and a nested `cfg_attr` is
+/// descended rather than left unread. All alternatives are returned because a
+/// set of cfg-selected paths has no single correct answer without evaluating the
+/// configuration; following every candidate that exists is the safe
+/// over-approximation for a tripwire.
+fn path_attribute_candidates(attributes: &[syn::Attribute]) -> Vec<String> {
+    let mut candidates = Vec::new();
+    for attribute in attributes {
+        collect_meta_path_values(&attribute.meta, &mut candidates);
+    }
+    candidates
 }
 
-/// The `path = "…"` value inside one `syn::Meta`, descending `cfg_attr` lists
-/// recursively. `cfg_attr(predicate, …)` puts its predicate first and its
-/// conditional attributes after it, so the predicate is skipped.
-fn meta_path_value(meta: &syn::Meta) -> Option<String> {
+/// Collects every `path = "…"` value inside one `syn::Meta`, descending
+/// `cfg_attr` lists recursively. `cfg_attr(predicate, …)` puts its predicate
+/// first and its conditional attributes after it, so the predicate is skipped.
+fn collect_meta_path_values(meta: &syn::Meta, candidates: &mut Vec<String>) {
     match meta {
         syn::Meta::NameValue(named) if named.path.is_ident("path") => {
-            let syn::Expr::Lit(syn::ExprLit {
+            if let syn::Expr::Lit(syn::ExprLit {
                 lit: syn::Lit::Str(literal),
                 ..
             }) = &named.value
-            else {
-                return None;
-            };
-            Some(literal.value())
+            {
+                candidates.push(literal.value());
+            }
         }
         syn::Meta::List(list) if list.path.is_ident("cfg_attr") => {
-            let nested = list
-                .parse_args_with(
-                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
-                )
-                .ok()?;
-            nested.iter().skip(1).find_map(meta_path_value)
+            let Ok(nested) = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            ) else {
+                return;
+            };
+            for meta in nested.iter().skip(1) {
+                collect_meta_path_values(meta, candidates);
+            }
         }
-        _ => None,
+        _ => {}
+    }
+}
+
+/// Whether a module declaration is gated by `#[cfg(…)]` or `#[cfg_attr(…)]`, so
+/// a missing source file may mean the module was compiled out rather than lost.
+fn is_cfg_gated(attributes: &[syn::Attribute]) -> bool {
+    attributes
+        .iter()
+        .any(|attribute| attribute.path().is_ident("cfg") || attribute.path().is_ident("cfg_attr"))
+}
+
+/// How a file was reached, because rustc resolves its child modules differently
+/// for each: a compiled target root and a file spliced in by `include!` own
+/// their directory (children sit beside them), while a file loaded through `mod`
+/// or `#[path]` follows the stem-named or `mod.rs` rule.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    Root,
+    Module,
+    Include,
+}
+
+impl Reach {
+    /// One bit per reach kind, so a file reached several ways is walked under
+    /// each directory rule rather than only the first.
+    fn bit(self) -> u8 {
+        match self {
+            Reach::Root => 1,
+            Reach::Module => 2,
+            Reach::Include => 4,
+        }
+    }
+
+    fn owns_its_directory(self) -> bool {
+        matches!(self, Reach::Root | Reach::Include)
     }
 }
 
@@ -960,25 +1015,49 @@ impl<'ast> Visit<'ast> for ModuleCollector<'_> {
         if let Some((_, items)) = &item.content {
             let outer_module_directory = self.module_directory.clone();
             let outer_path_base = self.path_base.clone();
-            self.module_directory = outer_module_directory.join(&name);
-            self.path_base = self.module_directory.clone();
-            for child in items {
-                self.visit_item(child);
+            // An inline module normally owns a directory named after itself, but
+            // `#[path = "…"]` on an inline module retargets its children (rustc
+            // appends the literal verbatim to the current module directory).
+            // Every cfg-selected alternative is followed, plus the default base,
+            // because a false predicate falls back to the default.
+            let mut bases = vec![outer_module_directory.join(&name)];
+            for path in path_attribute_candidates(&item.attrs) {
+                bases.push(outer_module_directory.join(path));
+            }
+            for base in bases {
+                self.module_directory = base.clone();
+                self.path_base = base;
+                for child in items {
+                    self.visit_item(child);
+                }
             }
             self.module_directory = outer_module_directory;
             self.path_base = outer_path_base;
             return;
         }
 
-        let candidates: Vec<PathBuf> = match path_attribute(&item.attrs) {
-            Some(path) => vec![self.path_base.join(path)],
-            None => vec![
+        let gated = is_cfg_gated(&item.attrs);
+        let paths = path_attribute_candidates(&item.attrs);
+        let candidates: Vec<PathBuf> = if paths.is_empty() {
+            vec![
                 self.module_directory.join(format!("{name}.rs")),
                 self.module_directory.join(&name).join("mod.rs"),
-            ],
+            ]
+        } else {
+            paths
+                .into_iter()
+                .map(|path| self.path_base.join(path))
+                .collect()
         };
-        if let Some(found) = candidates.iter().find(|candidate| candidate.is_file()) {
-            self.walk.visit_file(found);
+        let mut followed = false;
+        for candidate in &candidates {
+            if candidate.is_file() {
+                self.walk.visit_file(candidate, Reach::Module);
+                followed = true;
+            }
+        }
+        if !followed && !gated {
+            self.walk.missing_module(&self.file, &name, &candidates);
         }
     }
 
@@ -1015,7 +1094,7 @@ impl ModuleCollector<'_> {
             Ok(literals) if literals.len() == 1 => {
                 let candidate = self.file_directory.join(literals[0].value());
                 if candidate.is_file() {
-                    self.walk.visit_file(&candidate);
+                    self.walk.visit_file(&candidate, Reach::Include);
                 } else {
                     self.walk.missing_include(&candidate);
                 }
@@ -1069,7 +1148,7 @@ fn begins_with_string_literal(invocation: &syn::Macro) -> bool {
 /// matter which file the walk reaches first.
 struct SourceWalk {
     root: PathBuf,
-    seen: BTreeSet<PathBuf>,
+    seen: BTreeMap<PathBuf, u8>,
     documents: BTreeMap<PathBuf, String>,
     build_scripts: BTreeSet<PathBuf>,
     aliases: BTreeSet<String>,
@@ -1086,7 +1165,7 @@ impl SourceWalk {
             .collect();
         Self {
             root: root.to_path_buf(),
-            seen: BTreeSet::new(),
+            seen: BTreeMap::new(),
             documents: BTreeMap::new(),
             build_scripts,
             aliases: BTreeSet::from(["include".to_owned()]),
@@ -1103,7 +1182,7 @@ impl SourceWalk {
             self.bindings.clear();
             for root in roots {
                 if root.path.is_file() {
-                    self.visit_file(&root.path);
+                    self.visit_file(&root.path, Reach::Root);
                 }
             }
             if !grow_aliases(&mut self.aliases, &self.bindings) {
@@ -1119,7 +1198,7 @@ impl SourceWalk {
             .replace('\\', "/")
     }
 
-    fn visit_file(&mut self, file: &Path) {
+    fn visit_file(&mut self, file: &Path, reach: Reach) {
         let Ok(canonical) = file.canonicalize() else {
             self.violations.push(format!(
                 "{}: could not be resolved; failing closed",
@@ -1127,8 +1206,21 @@ impl SourceWalk {
             ));
             return;
         };
-        if !self.seen.insert(canonical.clone()) {
-            return;
+        // A file can be reached both as a module and as an `include!` target, and
+        // the two reaches resolve its child modules differently. Track each
+        // reach kind separately so both directory rules are followed; the token
+        // scan runs again but duplicate violations are collapsed later.
+        let reach_bit = reach.bit();
+        match self.seen.entry(canonical.clone()) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                if *entry.get() & reach_bit != 0 {
+                    return;
+                }
+                *entry.get_mut() |= reach_bit;
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(reach_bit);
+            }
         }
         let relative = self.relative(&canonical);
         let text = match std::fs::read_to_string(&canonical) {
@@ -1159,7 +1251,15 @@ impl SourceWalk {
         };
 
         let file_directory = canonical.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let child_directory = module_directory(&canonical);
+        // A compiled target root and a file reached by a literal `include!` own
+        // their directory for child `mod`s: children sit beside them, like a
+        // `mod.rs`, never under a stem-named subdirectory. A file reached through
+        // `mod`/`#[path]` keeps the normal rules.
+        let child_directory = if reach.owns_its_directory() {
+            file_directory.clone()
+        } else {
+            module_directory(&canonical)
+        };
         collect_file_use_bindings(&parsed, &mut self.bindings);
         let include_aliases = self.aliases.clone();
         let mut collector = ModuleCollector {
@@ -1177,6 +1277,17 @@ impl SourceWalk {
         self.violations.push(format!(
             "{}: literal `include!` target does not exist; failing closed",
             self.relative(target)
+        ));
+    }
+
+    fn missing_module(&mut self, site: &str, name: &str, candidates: &[PathBuf]) {
+        let listed = candidates
+            .iter()
+            .map(|candidate| self.relative(candidate))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.violations.push(format!(
+            "{site}: `mod {name}` resolves to no source file ({listed}); failing closed"
         ));
     }
 
@@ -2724,5 +2835,246 @@ fn a_cross_file_include_alias_with_a_missing_target_fails_closed() {
                 && line.contains("failing closed")
         }),
         "a cross-file alias whose literal target is missing must fail closed naming it; got {violations:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Regression: included-file module directories and cfg-selected `#[path]`
+// candidates (verifier holes, final fix 2026-12-10)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_compiled_target_root_resolves_child_modules_beside_it() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
+    std::fs::write(root.join("src-tauri/src/lib.rs"), "pub fn run() {}\n").expect("lib.rs");
+    std::fs::create_dir_all(root.join("src-tauri/tests/common")).expect("tests dir");
+    std::fs::write(root.join("src-tauri/tests/config.rs"), "mod common;\n").expect("test root");
+    std::fs::write(
+        root.join("src-tauri/tests/common/mod.rs"),
+        "use std::net::TcpStream;\n",
+    )
+    .expect("common module");
+
+    let roots = vec![
+        WalkRoot::source(root.join("src-tauri/src/lib.rs")),
+        WalkRoot::source(root.join("src-tauri/tests/config.rs")),
+    ];
+    let (_, violations) = rust_sources_from_roots(root, &roots);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("src-tauri/tests/common/mod.rs") && line.contains("std::net::")
+        }),
+        "a compiled target root not named lib/main/build (a test target such as config.rs) must resolve `mod common` beside itself (tests/common/mod.rs); got {violations:?}"
+    );
+}
+
+#[test]
+fn a_module_declared_in_an_included_file_resolves_beside_it() {
+    let violations = scan_files(&[
+        ("src-tauri/src/lib.rs", "include!(\"net_holder.inc\");\n"),
+        ("src-tauri/src/net_holder.inc", "pub mod net_egress;\n"),
+        ("src-tauri/src/net_egress.rs", "use std::net::TcpStream;\n"),
+    ]);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("src-tauri/src/net_egress.rs") && line.contains("std::net::")
+        }),
+        "a `mod` inside a file reached by `include!` must resolve beside the included file (net_egress.rs), not a stem-named subdirectory; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_module_in_a_nested_included_file_resolves_beside_that_file() {
+    let violations = scan_files(&[
+        ("src-tauri/src/lib.rs", "include!(\"holder.inc\");\n"),
+        (
+            "src-tauri/src/holder.inc",
+            "include!(\"nested/child.inc\");\n",
+        ),
+        ("src-tauri/src/nested/child.inc", "pub mod net_egress;\n"),
+        (
+            "src-tauri/src/nested/net_egress.rs",
+            "use std::net::TcpStream;\n",
+        ),
+    ]);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("src-tauri/src/nested/net_egress.rs") && line.contains("std::net::")
+        }),
+        "a `mod` inside an include reached through another include must resolve beside the nested included file (nested/net_egress.rs); got {violations:?}"
+    );
+}
+
+#[test]
+fn a_module_in_a_file_included_from_an_inline_module_resolves_beside_it() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "mod wrapper {\n    include!(\"deep/part.rs\");\n}\n",
+        ),
+        ("src-tauri/src/deep/part.rs", "pub mod net_egress;\n"),
+        (
+            "src-tauri/src/deep/net_egress.rs",
+            "use std::net::TcpStream;\n",
+        ),
+    ]);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("src-tauri/src/deep/net_egress.rs") && line.contains("std::net::")
+        }),
+        "an include nested in an inline module must still resolve its child `mod` beside the included file (deep/net_egress.rs); got {violations:?}"
+    );
+}
+
+#[test]
+fn a_module_in_a_file_included_through_an_alias_resolves_beside_it() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "mod inc_alias_holder;\nmod inc_alias_caller;\n",
+        ),
+        (
+            "src-tauri/src/inc_alias_holder.rs",
+            "pub use std::include as inc;\n",
+        ),
+        (
+            "src-tauri/src/inc_alias_caller.rs",
+            "use crate::inc_alias_holder::inc;\ninc!(\"net_alias_holder.inc\");\n",
+        ),
+        (
+            "src-tauri/src/net_alias_holder.inc",
+            "pub mod net_egress;\n",
+        ),
+        ("src-tauri/src/net_egress.rs", "use std::net::TcpStream;\n"),
+    ]);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("src-tauri/src/net_egress.rs") && line.contains("std::net::")
+        }),
+        "a `mod` in a file reached through a cross-file `include!` alias must resolve beside that file; got {violations:?}"
+    );
+}
+
+#[test]
+fn every_cfg_attr_path_candidate_is_scanned() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "#[cfg_attr(windows, path = \"net_benign.rs\")]\n#[cfg_attr(unix, path = \"net_payload.inc\")]\nmod net_pick;\n",
+        ),
+        ("src-tauri/src/net_benign.rs", "pub fn benign() {}\n"),
+        (
+            "src-tauri/src/net_payload.inc",
+            "use std::net::TcpStream;\n",
+        ),
+    ]);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("src-tauri/src/net_payload.inc") && line.contains("std::net::")
+        }),
+        "every existing `path` selected by a `cfg_attr` alternative must be scanned (net_payload.inc); got {violations:?}"
+    );
+}
+
+#[test]
+fn a_cfg_attr_path_candidate_is_scanned_when_an_earlier_one_is_missing() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "#[cfg_attr(windows, path = \"net_absent_win.rs\")]\n#[cfg_attr(unix, path = \"net_payload.inc\")]\nmod net_pick;\n",
+        ),
+        (
+            "src-tauri/src/net_payload.inc",
+            "use std::net::TcpStream;\n",
+        ),
+    ]);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("src-tauri/src/net_payload.inc") && line.contains("std::net::")
+        }),
+        "a `path` candidate that exists must be scanned even when an earlier cfg-selected candidate is missing; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_cfg_gated_path_module_with_no_existing_candidate_is_skipped() {
+    let violations = scan_files(&[(
+        "src-tauri/src/lib.rs",
+        "#[cfg_attr(windows, path = \"net_absent_a.rs\")]\n#[cfg_attr(unix, path = \"net_absent_b.rs\")]\nmod net_pick;\n",
+    )]);
+    assert!(
+        violations.is_empty(),
+        "a cfg-gated module whose candidates are all absent may be cfg'd out and must be skipped; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_plain_path_module_with_no_existing_candidate_fails_closed() {
+    let violations = scan_files(&[(
+        "src-tauri/src/lib.rs",
+        "#[path = \"net_absent.rs\"]\nmod net_pick;\n",
+    )]);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("src-tauri/src/net_absent.rs") && line.contains("failing closed")
+        }),
+        "an ungated `#[path]` module whose target is missing must fail closed naming the candidate; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_plain_module_with_no_source_file_fails_closed() {
+    let violations = scan_files(&[("src-tauri/src/lib.rs", "mod net_missing;\n")]);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("net_missing")
+                && line.contains("src-tauri/src/net_missing.rs")
+                && line.contains("failing closed")
+        }),
+        "an ungated `mod` whose `name.rs` and `name/mod.rs` are both missing must fail closed naming the candidates; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_path_child_module_of_an_included_file_is_scanned() {
+    let violations = scan_files(&[
+        ("src-tauri/src/lib.rs", "include!(\"net_holder.inc\");\n"),
+        (
+            "src-tauri/src/net_holder.inc",
+            "#[path = \"payload_dir/net_payload.inc\"]\npub mod net_egress;\n",
+        ),
+        (
+            "src-tauri/src/payload_dir/net_payload.inc",
+            "use std::net::TcpStream;\n",
+        ),
+    ]);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("src-tauri/src/payload_dir/net_payload.inc")
+                && line.contains("std::net::")
+        }),
+        "a `#[path]` child module declared in an included file must resolve relative to that file; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_path_on_an_inline_module_retargets_child_modules() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "#[path = \"sub\"]\nmod inline_holder {\n    pub mod net_egress;\n}\n",
+        ),
+        (
+            "src-tauri/src/sub/net_egress.rs",
+            "use std::net::TcpStream;\n",
+        ),
+    ]);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("src-tauri/src/sub/net_egress.rs") && line.contains("std::net::")
+        }),
+        "a `#[path]` on an inline module retargets its child modules to that directory (sub/net_egress.rs); got {violations:?}"
     );
 }
