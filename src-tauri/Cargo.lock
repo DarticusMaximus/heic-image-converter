@@ -1793,6 +1793,7 @@ dependencies = [
  "kamadak-exif",
  "libc",
  "rayon",
+ "regex",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -1802,6 +1803,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
  "tempfile",
+ "toml 0.8.2",
  "walkdir",
 ]
 

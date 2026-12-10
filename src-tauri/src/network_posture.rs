@@ -35,6 +35,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::LazyLock;
+
+use regex::Regex;
+use toml::Value;
 use walkdir::WalkDir;
 
 /// The project manifest, whose dependency tables are the direct dependency set
@@ -177,285 +181,98 @@ fn scan_tree(files: &[(&str, &str)]) -> Vec<String> {
 // Manifests
 // ---------------------------------------------------------------------------
 
-/// The section name, the `key = value` rows declared directly under it, and the
-/// raw body. A table header runs its section to the next header, so rows are
-/// read where they actually sit rather than by scanning the whole file.
-struct Section {
-    name: String,
-    entries: Vec<(String, String)>,
-    body: String,
-}
-
-fn manifest_sections(text: &str) -> Vec<Section> {
-    let mut sections: Vec<Section> = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let name = trimmed.trim_matches(['[', ']']).trim().to_owned();
-            sections.push(Section {
-                name,
-                entries: Vec::new(),
-                body: String::new(),
-            });
-            continue;
-        }
-        let Some(section) = sections.last_mut() else {
-            continue;
-        };
-        section.body.push_str(line);
-        section.body.push('\n');
-        if !line.starts_with(' ') && !line.starts_with('\t') {
-            if let Some((key, value)) = line.split_once('=') {
-                let key = key.trim().trim_matches('"').to_owned();
-                section.entries.push((key, value.trim().to_owned()));
-            }
-        }
-    }
-    sections
-}
-
-/// The quoted literal in `rest`, e.g. the value in `= "1.2"` or `#[path = "x"]`.
-fn quoted_value(rest: &str) -> Option<&str> {
-    let start = rest.find('"')?;
-    let tail = &rest[start + 1..];
-    let end = tail.find('"')?;
-    Some(&tail[..end])
-}
-
-/// The `package = "…"` rename in an inline table, when one is present.
-fn inline_package(value: &str) -> Option<&str> {
-    let mut rest = value;
-    while let Some(index) = rest.find("package") {
-        let after = &rest[index + "package".len()..];
-        if let Some(assignment) = after.trim_start().strip_prefix('=') {
-            return quoted_value(assignment.trim_start());
-        }
-        rest = &after[1.min(after.len())..];
-        if rest.is_empty() {
-            break;
-        }
-    }
-    None
-}
-
-fn declares_workspace(value: &str) -> bool {
-    value
-        .chars()
-        .filter(|character| !character.is_whitespace())
-        .collect::<String>()
-        .contains("workspace=true")
-}
-
-/// The segments of a table name, splitting on `.` outside quoted strings so
-/// `target.'cfg(unix)'.dependencies` keeps its cfg key intact.
-fn section_segments(name: &str) -> Option<Vec<String>> {
-    let mut segments = Vec::new();
-    let mut current = String::new();
-    let mut quote: Option<char> = None;
-    for character in name.chars() {
-        match quote {
-            Some(open) => {
-                if character == open {
-                    quote = None;
-                }
-                current.push(character);
-            }
-            None => match character {
-                '"' | '\'' => {
-                    quote = Some(character);
-                    current.push(character);
-                }
-                '.' => segments.push(std::mem::take(&mut current)),
-                _ => current.push(character),
-            },
-        }
-    }
-    if quote.is_some() {
-        return None;
-    }
-    segments.push(current);
-    Some(
-        segments
-            .into_iter()
-            .map(|segment| segment.trim().trim_matches(['"', '\'']).to_owned())
-            .collect(),
-    )
-}
-
 const DEPENDENCY_KINDS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
 
-/// A recognised dependency table. `dependency` is the crate a
-/// `[dependencies.name]` sub-table declares; `None` for the plain table.
-struct DependencyTable {
-    kind: &'static str,
-    dependency: Option<String>,
+/// The section path of a dependency key, e.g. `target.cfg(unix).dependencies`.
+fn section_label(location: &[String], key: &str) -> String {
+    let mut parts = location.to_vec();
+    parts.push(key.to_owned());
+    parts.join(".")
 }
 
-/// Classifies a table name. `Ok(None)` is an unrelated table, `Ok(Some(..))` a
-/// dependency table this parser reads (plain, per-crate sub-table, `target.` or
-/// `workspace.` scoped), and `Err(())` a dependencies-suffixed name it cannot
-/// read, which the caller fails closed on rather than skipping.
-fn dependency_table(name: &str) -> Result<Option<DependencyTable>, ()> {
-    let Some(segments) = section_segments(name) else {
-        return if name.contains("dependencies") {
-            Err(())
-        } else {
-            Ok(None)
-        };
-    };
-    let Some(index) = segments
-        .iter()
-        .position(|segment| DEPENDENCY_KINDS.contains(&segment.as_str()))
-    else {
-        return if segments
-            .last()
-            .is_some_and(|segment| segment.contains("dependencies"))
-        {
-            Err(())
-        } else {
-            Ok(None)
-        };
-    };
-    let kind = match segments[index].as_str() {
-        "dependencies" => "dependencies",
-        "dev-dependencies" => "dev-dependencies",
-        "build-dependencies" => "build-dependencies",
-        _ => unreachable!("the index selected a recognised kind"),
-    };
-    let scope = &segments[..index];
-    let scoped_target = scope.len() == 2 && scope[0] == "target";
-    let scoped_workspace = scope.len() == 1 && scope[0] == "workspace";
-    let rest = &segments[index + 1..];
-    if (!scope.is_empty() && !scoped_target && !scoped_workspace) || rest.len() > 1 {
-        return Err(());
+/// The package a dependency entry resolves to: the `package` rename when one is
+/// declared (either quote style — the TOML parser normalises it), otherwise the
+/// key it was declared under.
+fn entry_package(name: &str, spec: &Value) -> Result<String, String> {
+    match spec {
+        Value::String(_) => Ok(name.to_owned()),
+        Value::Table(table) => Ok(table
+            .get("package")
+            .and_then(Value::as_str)
+            .unwrap_or(name)
+            .to_owned()),
+        _ => Err(format!(
+            "`{name}` is neither a version string nor a table; failing closed"
+        )),
     }
-    Ok(Some(DependencyTable {
-        kind,
-        dependency: rest.first().cloned(),
-    }))
 }
 
 /// The `[workspace.dependencies]` entries, keyed by the name a member inherits.
-fn workspace_dependencies(text: &str) -> BTreeMap<String, String> {
+/// `None` means the workspace manifest could not be read, so an inherited entry
+/// must fail closed rather than be skipped.
+fn workspace_inherited(workspace: Option<&str>) -> Option<BTreeMap<String, String>> {
+    let document: Value = toml::from_str(workspace?).ok()?;
+    let table = document.get("workspace")?.get("dependencies")?.as_table()?;
     let mut inherited = BTreeMap::new();
-    for section in manifest_sections(text) {
-        if section.name != "workspace.dependencies" {
-            continue;
-        }
-        for (key, value) in section.entries {
-            let package = inline_package(&value).unwrap_or(key.as_str()).to_owned();
-            inherited.insert(key, package);
-        }
+    for (name, spec) in table {
+        inherited.insert(name.clone(), entry_package(name, spec).ok()?);
     }
-    inherited
+    Some(inherited)
 }
 
-/// Reads every dependency-bearing table, failing closed: a missing or duplicate
-/// `[dependencies]` header, a `dependencies.<name>` sub-table, and a table whose
-/// name this parser does not recognise are each a named failure. A table the
-/// parser cannot understand is a table whose dependencies were never checked, so
-/// silence would be the worst outcome.
+/// Reads every dependency-bearing table structurally. The understood slots are
+/// the root tables, `workspace.dependencies`, and `target.<cfg>` tables (whether
+/// written as a header or an inline `dependencies = { … }`). A
+/// `dependencies`-suffixed key anywhere else is a named failure rather than a
+/// skip, because silence would mean those dependencies were never checked.
 fn scan_manifest(path: &str, text: &str) -> Vec<String> {
     scan_manifest_with_workspace(path, text, None)
 }
 
 fn scan_manifest_with_workspace(path: &str, text: &str, workspace: Option<&str>) -> Vec<String> {
-    let sections = manifest_sections(text);
     let mut violations: BTreeSet<String> = BTreeSet::new();
 
-    let plain = sections
-        .iter()
-        .filter(|section| section.name == "dependencies")
+    // `[dependencies]` cannot appear twice in valid TOML, but the duplicate is a
+    // bypass the gate must name, so detect it before the parse rejects the file.
+    let plain_headers = text
+        .lines()
+        .filter(|line| line.trim() == "[dependencies]")
         .count();
-    match plain {
-        0 | 1 => {}
-        count => {
+    if plain_headers > 1 {
+        violations.insert(format!(
+            "{path}: duplicate [dependencies] header ({plain_headers} tables); exactly one is allowed"
+        ));
+        return violations.into_iter().collect();
+    }
+
+    let document: Value = match toml::from_str(text) {
+        Ok(document) => document,
+        Err(err) => {
             violations.insert(format!(
-                "{path}: duplicate [dependencies] header ({count} tables); exactly one is allowed"
+                "{path}: could not parse the manifest as TOML ({err}); failing closed"
             ));
+            return violations.into_iter().collect();
         }
-    }
+    };
+    let Some(root) = document.as_table() else {
+        violations.insert(format!(
+            "{path}: the manifest is not a table; failing closed"
+        ));
+        return violations.into_iter().collect();
+    };
 
-    let inherited = workspace.map(workspace_dependencies);
+    let inherited = workspace_inherited(workspace);
+    let mut saw_plain_dependencies = false;
+    walk_manifest_table(
+        path,
+        root,
+        &mut Vec::new(),
+        inherited.as_ref(),
+        &mut saw_plain_dependencies,
+        &mut violations,
+    );
 
-    let mut normal_tables = 0usize;
-    for section in &sections {
-        let table = match dependency_table(&section.name) {
-            Ok(Some(table)) => table,
-            Ok(None) => continue,
-            Err(()) => {
-                violations.insert(format!(
-                    "{path}: [{}] is a dependencies table the scanner does not understand; failing closed",
-                    section.name
-                ));
-                continue;
-            }
-        };
-
-        if table.kind != "dependencies" {
-            continue;
-        }
-        normal_tables += 1;
-
-        let declared_rows: Vec<(&str, &str)> = match table.dependency.as_deref() {
-            Some(name) => vec![(name, section.body.as_str())],
-            None => section
-                .entries
-                .iter()
-                .map(|(key, value)| (key.as_str(), value.as_str()))
-                .collect(),
-        };
-
-        for (key, value) in declared_rows {
-            let declared = inline_package(value).unwrap_or(key);
-            if is_denied_package(declared) {
-                if declared == key {
-                    violations.insert(format!(
-                        "{path}: [{}] names HTTP-capable package `{declared}`",
-                        section.name
-                    ));
-                } else {
-                    violations.insert(format!(
-                        "{path}: [{}] names `{key}` resolving to HTTP-capable package `{declared}`",
-                        section.name
-                    ));
-                }
-            }
-            if declares_workspace(value) {
-                match inherited.as_ref().and_then(|map| map.get(key)) {
-                    Some(package) if is_denied_package(package) => {
-                        violations.insert(format!(
-                            "{path}: [{}] `{key}` inherits HTTP-capable package `{package}` from the workspace manifest",
-                            section.name
-                        ));
-                    }
-                    Some(_) => {}
-                    None => {
-                        violations.insert(format!(
-                            "{path}: [{}] `{key}` inherits from a workspace manifest that could not be resolved; failing closed",
-                            section.name
-                        ));
-                    }
-                }
-            }
-        }
-
-        for denied in DENIED_PACKAGES {
-            let spaced = format!("package = \"{denied}\"");
-            let tight = format!("package=\"{denied}\"");
-            if section.body.contains(&spaced) || section.body.contains(&tight) {
-                violations.insert(format!(
-                    "{path}: [{}] renames HTTP-capable package `{denied}`",
-                    section.name
-                ));
-            }
-        }
-    }
-
-    if normal_tables == 0 {
+    if !saw_plain_dependencies {
         violations.insert(format!(
             "{path}: no [dependencies] header; the direct dependency table is missing"
         ));
@@ -464,14 +281,127 @@ fn scan_manifest_with_workspace(path: &str, text: &str, workspace: Option<&str>)
     violations.into_iter().collect()
 }
 
-/// True when `name` is declared under `table`, in either the `key = …` form or
-/// the `[table.name]` sub-table form.
-fn declares(sections: &[Section], table: &str, name: &str) -> bool {
-    let sub_table = format!("{table}.{name}");
-    sections.iter().any(|section| {
-        (section.name == table && section.entries.iter().any(|(key, _)| key == name))
-            || section.name == sub_table
-    })
+fn walk_manifest_table(
+    path: &str,
+    table: &toml::Table,
+    location: &mut Vec<String>,
+    inherited: Option<&BTreeMap<String, String>>,
+    saw_plain_dependencies: &mut bool,
+    violations: &mut BTreeSet<String>,
+) {
+    for (key, value) in table {
+        let is_kind = DEPENDENCY_KINDS.contains(&key.as_str());
+        let mentions_dependencies = key == "dependencies" || key.ends_with("dependencies");
+        if is_kind || mentions_dependencies {
+            let understood = match key.as_str() {
+                "dependencies" => {
+                    location.is_empty()
+                        || (location.len() == 1 && location[0] == "workspace")
+                        || (location.len() == 2 && location[0] == "target")
+                }
+                "dev-dependencies" | "build-dependencies" => {
+                    location.is_empty() || (location.len() == 2 && location[0] == "target")
+                }
+                _ => false,
+            };
+            if !understood {
+                violations.insert(format!(
+                    "{path}: [{}] is a dependencies table the scanner does not understand; failing closed",
+                    section_label(location, key)
+                ));
+                continue;
+            }
+            if location.is_empty() && key == "dependencies" {
+                *saw_plain_dependencies = true;
+            }
+            let Some(entries) = value.as_table() else {
+                violations.insert(format!(
+                    "{path}: [{}] is a dependencies table that is not a table; failing closed",
+                    section_label(location, key)
+                ));
+                continue;
+            };
+            scan_dependency_entries(
+                path,
+                location,
+                key,
+                entries,
+                key == "dependencies",
+                inherited,
+                violations,
+            );
+            continue;
+        }
+        if let Some(child) = value.as_table() {
+            location.push(key.clone());
+            walk_manifest_table(
+                path,
+                child,
+                location,
+                inherited,
+                saw_plain_dependencies,
+                violations,
+            );
+            location.pop();
+        }
+    }
+}
+
+fn scan_dependency_entries(
+    path: &str,
+    location: &[String],
+    kind: &str,
+    entries: &toml::Table,
+    normal: bool,
+    inherited: Option<&BTreeMap<String, String>>,
+    violations: &mut BTreeSet<String>,
+) {
+    let section = section_label(location, kind);
+    for (name, spec) in entries {
+        let package = match entry_package(name, spec) {
+            Ok(package) => package,
+            Err(err) => {
+                violations.insert(format!("{path}: [{section}] {err}"));
+                continue;
+            }
+        };
+
+        let inherits_workspace = spec
+            .as_table()
+            .and_then(|table| table.get("workspace"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        if inherits_workspace {
+            match inherited.and_then(|map| map.get(name)) {
+                Some(package) if normal && is_denied_package(package) => {
+                    violations.insert(format!(
+                        "{path}: [{section}] `{name}` inherits HTTP-capable package `{package}` from the workspace manifest"
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    violations.insert(format!(
+                        "{path}: [{section}] `{name}` inherits from a workspace manifest that could not be resolved; failing closed"
+                    ));
+                }
+            }
+            continue;
+        }
+
+        if !normal || !is_denied_package(&package) {
+            continue;
+        }
+        let entry = format!("{section}.{name}");
+        if package == *name {
+            violations.insert(format!(
+                "{path}: [{section}] names HTTP-capable package `{package}` (entry [{entry}])"
+            ));
+        } else {
+            violations.insert(format!(
+                "{path}: [{section}] names `{name}` resolving to HTTP-capable package `{package}` (entry [{entry}])"
+            ));
+        }
+    }
 }
 
 /// The nearest ancestor manifest declaring a `[workspace]`, if any.
@@ -483,9 +413,10 @@ fn workspace_manifest_text() -> Option<String> {
         let Ok(text) = std::fs::read_to_string(&candidate) else {
             continue;
         };
-        if manifest_sections(&text)
-            .iter()
-            .any(|section| section.name == "workspace")
+        if toml::from_str::<Value>(&text)
+            .ok()
+            .and_then(|document| document.get("workspace").map(Value::is_table))
+            == Some(true)
         {
             return Some(text);
         }
@@ -696,63 +627,70 @@ fn path_package_manifests(metadata_json: &str) -> Result<Vec<String>, Vec<String
 // Source walk
 // ---------------------------------------------------------------------------
 
+/// A `#[path = "…"]` attribute, in either the plain or raw-string form.
+static PATH_ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r##"#\[\s*path\s*=\s*(?:r#*"([^"]*)"#*|"([^"]*)")\s*\]"##)
+        .expect("the path attribute regex is valid")
+});
+
+/// A `mod name;` declaration at the start of a line, preceded by any run of
+/// attributes and an optional visibility. The whole declaration is matched so a
+/// `#[path = "…"] mod name;` on one line is indivisible, and an attribute on the
+/// preceding line is part of the same declaration.
+static MOD_DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?ms)^[ \t]*(?P<attrs>(?:#\[[^\]]*\]\s*)*)(?:pub(?:\s*\([^)]*\))?\s+)?\bmod\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*;"#,
+    )
+    .expect("the module declaration regex is valid")
+});
+
+/// An `include!("…")` call, tolerating whitespace between `include!` and `(` and
+/// inside the parentheses. A macro-computed path has no string literal and is
+/// not matched, because it is not in the committed tree.
+static INCLUDE_TARGET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r##"\binclude\s*!\s*\(\s*(?:r#*"([^"]*)"#*|"([^"]*)")\s*\)"##)
+        .expect("the include target regex is valid")
+});
+
 /// `(path attribute, module name)` for every `mod name;` declaration.
 fn module_declarations(text: &str) -> Vec<(Option<String>, String)> {
-    let mut declarations = Vec::new();
-    let mut pending_path: Option<String> = None;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("//") {
-            continue;
-        }
-        if trimmed.starts_with("#[") {
-            if let Some(rest) = trimmed.strip_prefix("#[path") {
-                pending_path = quoted_value(rest).map(str::to_owned);
-            }
-            continue;
-        }
-        if let Some(name) = module_name(trimmed) {
-            declarations.push((pending_path.take(), name));
-            continue;
-        }
-        pending_path = None;
-    }
-    declarations
+    MOD_DECLARATION
+        .captures_iter(text)
+        .map(|declaration| {
+            let name = declaration
+                .name("name")
+                .expect("a module declaration captures its name")
+                .as_str()
+                .to_owned();
+            let path = declaration
+                .name("attrs")
+                .and_then(|attrs| PATH_ATTRIBUTE.captures(attrs.as_str()))
+                .map(|attribute| {
+                    attribute
+                        .get(1)
+                        .or_else(|| attribute.get(2))
+                        .expect("a path attribute captures its literal")
+                        .as_str()
+                        .to_owned()
+                });
+            (path, name)
+        })
+        .collect()
 }
 
-fn module_name(line: &str) -> Option<String> {
-    let index = line.find("mod ")?;
-    let before = &line[..index];
-    if !before.is_empty() && !before.ends_with(' ') && !before.ends_with(')') {
-        return None;
-    }
-    let after = &line[index + "mod ".len()..];
-    let name: String = after
-        .chars()
-        .take_while(|character| character.is_alphanumeric() || *character == '_')
-        .collect();
-    if name.is_empty() {
-        return None;
-    }
-    let rest = after[name.len()..].trim_start();
-    rest.starts_with(';').then_some(name)
-}
-
-/// The literal paths in `include!("…")`. A macro-computed path (an `OUT_DIR`
-/// file) is not in the committed tree and is not followed.
+/// The literal paths in `include!("…")`.
 fn include_targets(text: &str) -> Vec<String> {
-    let mut targets = Vec::new();
-    let mut rest = text;
-    while let Some(index) = rest.find("include!(") {
-        let after = rest[index + "include!(".len()..].trim_start();
-        if let Some(literal) = after.strip_prefix('"') {
-            if let Some(end) = literal.find('"') {
-                targets.push(literal[..end].to_owned());
-            }
-        }
-        rest = &rest[index + "include!(".len()..];
-    }
-    targets
+    INCLUDE_TARGET
+        .captures_iter(text)
+        .map(|target| {
+            target
+                .get(1)
+                .or_else(|| target.get(2))
+                .expect("an include target captures its literal")
+                .as_str()
+                .to_owned()
+        })
+        .collect()
 }
 
 fn collect_rust_modules(file: &Path, seen: &mut BTreeMap<PathBuf, String>) {
@@ -1286,13 +1224,22 @@ fn an_included_source_is_scanned() {
 
 #[test]
 fn the_vendored_heif_declares_ureq_only_at_build_time() {
-    let sections = manifest_sections(&read_repo_file(VENDOR_MANIFEST));
+    let document: Value = toml::from_str(&read_repo_file(VENDOR_MANIFEST))
+        .expect("the vendored manifest is valid TOML");
+    let build = document
+        .get("build-dependencies")
+        .and_then(Value::as_table)
+        .expect("the vendored manifest declares [build-dependencies]");
     assert!(
-        declares(&sections, "build-dependencies", "ureq"),
+        build.contains_key("ureq"),
         "{VENDOR_MANIFEST} must declare `ureq` under [build-dependencies]; the codec download runs at build time"
     );
+    let normal = document
+        .get("dependencies")
+        .and_then(Value::as_table)
+        .expect("the vendored manifest declares [dependencies]");
     assert!(
-        !declares(&sections, "dependencies", "ureq"),
+        !normal.contains_key("ureq"),
         "{VENDOR_MANIFEST} must not declare `ureq` under [dependencies]; a normal dependency would link an HTTP client into the shipped binary"
     );
 }
@@ -1437,5 +1384,101 @@ fn a_parenthesised_fetch_reference_is_rejected() {
     assert!(
         violations.iter().any(|line| line.contains("(fetch)")),
         "a parenthesised `(fetch)` reference must be rejected by name; got {violations:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Regression: token-shape bypasses (verifier holes, 2026-12-10)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_path_attribute_on_the_same_line_is_scanned() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
+    std::fs::write(
+        root.join("src-tauri/src/lib.rs"),
+        "#[path = \"egress_same_line.rs\"] mod egress_same_line;\n",
+    )
+    .expect("lib.rs");
+    std::fs::write(
+        root.join("src-tauri/src/egress_same_line.rs"),
+        "use std::net::TcpStream;\n",
+    )
+    .expect("egress.rs");
+
+    let documents = rust_sources(root);
+    let pairs: Vec<(&str, &str)> = documents
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let violations = scan_tree(&pairs);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("src-tauri/src/egress_same_line.rs") && line.contains("std::net::")
+        }),
+        "a `#[path = \"…\"] mod …;` on one line must be scanned by path; got {violations:?}"
+    );
+}
+
+#[test]
+fn an_include_with_whitespace_before_the_parenthesis_is_scanned() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
+    std::fs::write(
+        root.join("src-tauri/src/lib.rs"),
+        "include! (\"egress_inc.rs\");\n",
+    )
+    .expect("lib.rs");
+    std::fs::write(
+        root.join("src-tauri/src/egress_inc.rs"),
+        "use std::net::TcpStream;\n",
+    )
+    .expect("egress_inc.rs");
+
+    let documents = rust_sources(root);
+    let pairs: Vec<(&str, &str)> = documents
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    let violations = scan_tree(&pairs);
+    assert!(
+        violations
+            .iter()
+            .any(|line| line.contains("src-tauri/src/egress_inc.rs") && line.contains("std::net::")),
+        "an `include! (\"…\")` with whitespace before `(` must be scanned; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_single_quoted_package_rename_in_the_vendored_manifest_is_rejected() {
+    let manifest = read_repo_file(VENDOR_MANIFEST);
+    assert!(
+        manifest.contains("[dependencies.image]"),
+        "the fixture mutation relies on the vendored manifest declaring [dependencies.image]"
+    );
+    let mutated = manifest.replace(
+        "[dependencies.image]",
+        "[dependencies]\nclient = { package = 'reqwest', version = \"0.13\" }\n\n[dependencies.image]",
+    );
+    let violations = scan_manifest(VENDOR_MANIFEST, &mutated);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains(VENDOR_MANIFEST)
+                && line.contains("HTTP-capable")
+                && line.contains("reqwest")
+        }),
+        "a single-quoted `package = 'reqwest'` rename in the vendored manifest must fail naming reqwest and the manifest path; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_target_inline_dependencies_table_is_rejected() {
+    let manifest = "[dependencies]\nserde = \"1\"\n\n[target.'cfg(unix)']\ndependencies = { reqwest = \"0.13\" }\n";
+    let violations = scan_manifest(MANIFEST, manifest);
+    assert!(
+        violations.iter().any(|line| line.contains("reqwest")),
+        "an inline `dependencies = {{ reqwest = \"0.13\" }}` under [target.'cfg(unix)'] must be rejected by name; got {violations:?}"
     );
 }
