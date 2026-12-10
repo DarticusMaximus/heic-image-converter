@@ -25,10 +25,12 @@
 //!   `src` subtree. Only immediate `target/`, `tests/`, `benches/`, `examples/`,
 //!   `.git/` and `node_modules/` children of the package root are pruned; a
 //!   directory with one of those names deeper in the tree is still scanned
-//!   because it may be a shipped module. A nested directory carrying its own
-//!   `Cargo.toml` is another path package and is left to that package's own
-//!   target walk. Every file is parsed with `syn` and token-scanned as Rust, and
-//!   files are deduplicated by canonical path.
+//!   because it may be a shipped module. A nested directory is skipped only when
+//!   it is the root of a path package reported by `cargo metadata` — that
+//!   package's own targets cover it — so a stray `Cargo.toml` does not exempt a
+//!   directory. Symlinked directories are followed, with a loop or walk error
+//!   failing closed naming the path. Every file is parsed with `syn` and
+//!   token-scanned as Rust, and files are deduplicated by canonical path.
 //!
 //!   A literal `include!` target is followed recursively, whatever its
 //!   extension, from the directory of the file that names it, so a generated
@@ -1016,9 +1018,18 @@ struct IncludeCollector<'a> {
 
 impl<'ast> Visit<'ast> for IncludeCollector<'_> {
     fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
-        if item.content.is_none() {
+        let candidates = path_attribute_candidates(&item.attrs);
+        if item.content.is_some() {
+            // `#[path]` on an inline module retargets its child modules to that
+            // directory; rustc resolves children there, so scan the whole tree.
+            for candidate in &candidates {
+                let path = self.file_directory.join(candidate);
+                if path.is_dir() || path.is_file() {
+                    self.walk.walk_path_directory(&path);
+                }
+            }
+        } else {
             let name = item.ident.unraw().to_string();
-            let candidates = path_attribute_candidates(&item.attrs);
             let mut followed = false;
             for candidate in &candidates {
                 let path = self.file_directory.join(candidate);
@@ -1110,10 +1121,11 @@ fn begins_with_string_literal(invocation: &syn::Macro) -> bool {
 }
 
 /// Whether a directory walk should skip an entry. Only immediate children of
-/// the package root are pruned by name. A nested directory that carries its own
-/// `Cargo.toml` is another path package: its own compiled targets walk it, so
-/// this walk must not duplicate (or, worse, prune into the parent) that package.
-fn pruned_directory(entry: &walkdir::DirEntry) -> bool {
+/// the package root are pruned by name. A nested directory is skipped only when
+/// it is the root of an actual path package from `cargo metadata`: that package
+/// has its own target walk, so this walk must not duplicate it. A directory with
+/// a stray `Cargo.toml` is not a package and is scanned like any other.
+fn pruned_directory(entry: &walkdir::DirEntry, package_roots: &BTreeSet<PathBuf>) -> bool {
     if !entry.file_type().is_dir() || entry.depth() == 0 {
         return false;
     }
@@ -1123,8 +1135,10 @@ fn pruned_directory(entry: &walkdir::DirEntry) -> bool {
             return true;
         }
     }
-    let nested_package = entry.path().join("Cargo.toml").is_file();
-    nested_package
+    entry
+        .path()
+        .canonicalize()
+        .is_ok_and(|canonical| package_roots.contains(&canonical))
 }
 
 /// The whole compiled source surface: every file found by the directory scan
@@ -1139,6 +1153,7 @@ fn pruned_directory(entry: &walkdir::DirEntry) -> bool {
 /// matter which file the scan sees first.
 struct SourceWalk {
     root: PathBuf,
+    package_roots: BTreeSet<PathBuf>,
     seen: BTreeSet<PathBuf>,
     documents: BTreeMap<PathBuf, String>,
     build_scripts: BTreeSet<PathBuf>,
@@ -1154,8 +1169,13 @@ impl SourceWalk {
             .filter(|target| target.build_script)
             .filter_map(|target| target.own_file.canonicalize().ok())
             .collect();
+        let package_roots = targets
+            .iter()
+            .filter_map(|target| target.package_directory.canonicalize().ok())
+            .collect();
         Self {
             root: root.to_path_buf(),
+            package_roots,
             seen: BTreeSet::new(),
             documents: BTreeMap::new(),
             build_scripts,
@@ -1197,30 +1217,87 @@ impl SourceWalk {
     }
 
     /// Reads and scans every `.rs` file under a package directory, following
-    /// literal `include!` and `#[path]` targets from each one. The target's own
-    /// file is scanned separately, so a target whose source sits outside its
-    /// package directory is still read.
+    /// literal `include!` and `#[path]` targets from each one. Symlinked
+    /// directories are followed; a loop or walk error fails closed naming the
+    /// path. The target's own file is scanned separately, so a target whose
+    /// source sits outside its package directory is still read.
     fn walk_directory(&mut self, directory: &Path) {
         if !directory.is_dir() {
             return;
         }
-        for entry in WalkDir::new(directory)
-            .into_iter()
-            .filter_entry(|entry| !pruned_directory(entry))
+        let mut files = Vec::new();
+        let mut errors = Vec::new();
         {
+            let package_roots = &self.package_roots;
+            for entry in WalkDir::new(directory)
+                .follow_links(true)
+                .into_iter()
+                .filter_entry(|entry| !pruned_directory(entry, package_roots))
+            {
+                match entry {
+                    Ok(entry) => {
+                        let path = entry.into_path();
+                        if path.is_file()
+                            && path.extension().and_then(|ext| ext.to_str()) == Some("rs")
+                        {
+                            files.push(path);
+                        }
+                    }
+                    Err(err) => {
+                        let path = err
+                            .path()
+                            .map(|path| self.relative(path))
+                            .unwrap_or_else(|| self.relative(directory));
+                        errors.push(format!(
+                            "{path}: could not walk the source tree ({err}); failing closed"
+                        ));
+                    }
+                }
+            }
+        }
+        self.violations.extend(errors);
+        for file in files {
+            self.scan_file(&file);
+        }
+    }
+
+    /// Reads every `.rs` file under an explicit `#[path]` directory (an inline
+    /// module's child directory), without package-root pruning: the declaration
+    /// named this tree, so all of it is source. Symlinks are followed and a
+    /// loop or walk error fails closed.
+    fn walk_path_directory(&mut self, directory: &Path) {
+        if directory.is_file() {
+            self.scan_file(directory);
+            return;
+        }
+        if !directory.is_dir() {
+            return;
+        }
+        let mut files = Vec::new();
+        let mut errors = Vec::new();
+        for entry in WalkDir::new(directory).follow_links(true) {
             match entry {
                 Ok(entry) => {
                     let path = entry.into_path();
                     if path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("rs")
                     {
-                        self.scan_file(&path);
+                        files.push(path);
                     }
                 }
-                Err(err) => self.violations.push(format!(
-                    "{}: could not walk the source tree ({err}); failing closed",
-                    self.relative(directory)
-                )),
+                Err(err) => {
+                    let path = err
+                        .path()
+                        .map(|path| self.relative(path))
+                        .unwrap_or_else(|| self.relative(directory));
+                    errors.push(format!(
+                        "{path}: could not walk the source tree ({err}); failing closed"
+                    ));
+                }
             }
+        }
+        self.violations.extend(errors);
+        for file in files {
+            self.scan_file(&file);
         }
     }
 
@@ -1980,6 +2057,90 @@ fn a_package_root_tests_directory_is_pruned() {
     assert!(
         violations.is_empty(),
         "the package-root `tests/` tree is not shipped and must be pruned; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_stray_nested_manifest_does_not_hide_source() {
+    let violations = scan_files(&[
+        ("src-tauri/src/lib.rs", "pub mod hidden;\n"),
+        (
+            "src-tauri/src/hidden/Cargo.toml",
+            "[package]\nname = \"stray\"\n",
+        ),
+        ("src-tauri/src/hidden/mod.rs", "use std::net::TcpStream;\n"),
+    ]);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("src-tauri/src/hidden/mod.rs") && line.contains("std::net::")
+        }),
+        "a stray `Cargo.toml` must not exempt a nested directory from the scan; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_path_on_an_inline_module_scans_its_child_directory() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path().join("repo");
+    std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
+    let shared = directory.path().join("inline_shared");
+    std::fs::create_dir_all(&shared).expect("shared dir");
+    std::fs::write(
+        root.join("src-tauri/src/lib.rs"),
+        "#[path = \"../../../inline_shared\"]\npub mod holder {\n    pub mod egress;\n}\n",
+    )
+    .expect("lib.rs");
+    std::fs::write(shared.join("egress.rs"), "use std::net::TcpStream;\n").expect("egress.rs");
+
+    let violations = scan_root(&root);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("inline_shared/egress.rs") && line.contains("std::net::")
+        }),
+        "a `#[path]` on an inline module must scan every `.rs` under that directory; got {violations:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_source_directory_is_scanned() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path().join("repo");
+    std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
+    let shared = directory.path().join("shared");
+    std::fs::create_dir_all(&shared).expect("shared dir");
+    std::fs::write(root.join("src-tauri/src/lib.rs"), "pub mod linked;\n").expect("lib.rs");
+    std::fs::write(shared.join("mod.rs"), "use std::net::TcpStream;\n").expect("mod.rs");
+    symlink(&shared, root.join("src-tauri/src/linked")).expect("symlink");
+
+    let violations = scan_root(&root);
+    assert!(
+        violations
+            .iter()
+            .any(|line| line.contains("shared/mod.rs") && line.contains("std::net::")),
+        "a symlinked source directory must be descended and its files scanned; got {violations:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_loop_fails_closed() {
+    use std::os::unix::fs::symlink;
+
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path().join("repo");
+    std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
+    std::fs::write(root.join("src-tauri/src/lib.rs"), "pub fn run() {}\n").expect("lib.rs");
+    symlink(root.join("src-tauri/src"), root.join("src-tauri/src/loop")).expect("symlink");
+
+    let violations = scan_root(&root);
+    assert!(
+        violations
+            .iter()
+            .any(|line| line.contains("failing closed")),
+        "a symlink loop must fail closed rather than being skipped; got {violations:?}"
     );
 }
 
