@@ -13,8 +13,23 @@ die() {
 usage() {
   cat <<'EOF'
 Usage: scripts/appimage/build.sh
+       scripts/appimage/build.sh --preflight
 
 Build the distributable AppImage from HEAD inside the pinned build image.
+
+  --preflight  Print the content-keyed build image tag and, when that image is
+               present, run only the toolchain record and pin assertion inside
+               it. Nothing is built. Useful for seeing whether a pins.env or
+               Dockerfile edit forces a rebuild. It does not require a clean
+               tree.
+
+The build image tag is a content key over the pinned base image digest,
+scripts/appimage/Dockerfile, and scripts/appimage/pins.env, so editing any of
+them yields a new tag and a rebuild instead of silently reusing a stale image.
+Every run also asserts the container's rustc and node versions against pins.env
+before the long build, and fails with appimage: toolchain-mismatch otherwise.
+WebKitGTK is recorded from the container and asserted once pins.env carries a
+WEBKIT2GTK_VERSION pin.
 
 Environment:
   CI_PACKAGE_DIR        Workspace (default: ${TMPDIR:-/tmp}/heic-package.XXXXXX).
@@ -30,24 +45,30 @@ commit, and the hashes of the linuxdeploy tools the bundler downloaded.
 EOF
 }
 
+mode=build
 case "${1-}" in
   "") ;;
   -h | --help)
     usage
     exit 0
     ;;
+  --preflight)
+    mode=preflight
+    ;;
   *)
     die "appimage: unknown argument: $1"
     ;;
 esac
 
-dirty="$(git status --porcelain)"
-if [[ -n "$dirty" ]]; then
-  printf '%s\n' "$dirty" >&2
-  die "appimage: working tree is dirty; commit first. The artifact is built from HEAD, so uncommitted work is not certified."
+if [[ "$mode" == build ]]; then
+  dirty="$(git status --porcelain)"
+  if [[ -n "$dirty" ]]; then
+    printf '%s\n' "$dirty" >&2
+    die "appimage: working tree is dirty; commit first. The artifact is built from HEAD, so uncommitted work is not certified."
+  fi
 fi
 
-for tool in git tar sha256sum file readelf mktemp df awk stat find; do
+for tool in git tar sha256sum file readelf mktemp df awk stat find timeout; do
   command -v "$tool" >/dev/null 2>&1 || die "appimage: required host tool not found on PATH: $tool"
 done
 
@@ -75,8 +96,92 @@ case "$BASE_IMAGE" in
 esac
 image_digest="sha256:${BASE_IMAGE##*@sha256:}"
 [[ "$image_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || die "appimage: BASE_IMAGE digest is not 64 hex characters: $image_digest"
-short_digest="${image_digest#sha256:}"
-image_tag="heic-appimage-build:${short_digest:0:12}"
+
+dockerfile="scripts/appimage/Dockerfile"
+[[ -f "$dockerfile" ]] || die "appimage: missing $dockerfile"
+image_content_key="$(
+  {
+    printf '%s\n' "$image_digest"
+    cat "$dockerfile"
+    cat "$pins_file"
+  } | sha256sum | awk '{ print $1 }'
+)"
+[[ "$image_content_key" =~ ^[0-9a-f]{64}$ ]] || die "appimage: could not compute the build image content key"
+image_tag="heic-appimage-build:${image_content_key:0:12}"
+
+toolchain_script="$(cat <<'CONTAINER'
+set -euo pipefail
+
+rustc_full="$(rustc --version)"
+cargo_full="$(cargo --version)"
+node_full="$(node --version)"
+npm_full="$(npm --version)"
+webkit_full="$(pkg-config --modversion webkit2gtk-4.1)"
+libclang_full="$(ldconfig -p 2>/dev/null | awk '/libclang/ { print $1; exit }')"
+
+{
+  printf 'rustc: %s\n' "$rustc_full"
+  printf 'cargo: %s\n' "$cargo_full"
+  printf 'node: %s\n' "$node_full"
+  printf 'npm: %s\n' "$npm_full"
+  printf 'webkit2gtk-4.1: %s\n' "$webkit_full"
+  printf 'libclang: %s\n' "$libclang_full"
+} | tee /out/build-env.txt
+
+toolchain_mismatch() {
+  printf 'appimage: toolchain-mismatch: %s is %s, but pins.env pins %s\n' "$1" "$3" "$2" >&2
+  exit 51
+}
+
+want_rustc="${HIC_PIN_RUST_VERSION:-}"
+want_node="${HIC_PIN_NODE_VERSION:-}"
+want_webkit="${HIC_PIN_WEBKIT2GTK_VERSION:-}"
+
+if [[ -z "$want_rustc" ]]; then
+  printf 'appimage: toolchain-mismatch: the host did not pass RUST_VERSION from pins.env\n' >&2
+  exit 51
+fi
+rustc_number="${rustc_full#rustc }"
+rustc_number="${rustc_number%% *}"
+[[ "$rustc_number" == "$want_rustc" ]] || toolchain_mismatch rustc "$want_rustc" "$rustc_number"
+
+if [[ -z "$want_node" ]]; then
+  printf 'appimage: toolchain-mismatch: the host did not pass NODE_VERSION from pins.env\n' >&2
+  exit 51
+fi
+node_number="${node_full#v}"
+want_node="${want_node#v}"
+[[ "$node_number" == "$want_node" ]] || toolchain_mismatch node "$want_node" "$node_number"
+
+if [[ -n "$want_webkit" ]]; then
+  [[ "$webkit_full" == "$want_webkit" ]] || toolchain_mismatch webkit2gtk-4.1 "$want_webkit" "$webkit_full"
+else
+  printf 'appimage: toolchain: webkit2gtk-4.1 %s is recorded but not asserted; pins.env sets no WEBKIT2GTK_VERSION\n' "$webkit_full" >&2
+fi
+CONTAINER
+)"
+
+if [[ "$mode" == preflight ]]; then
+  printf 'appimage: preflight: base image digest: %s\n' "$image_digest"
+  printf 'appimage: preflight: image content key: %s\n' "$image_content_key"
+  printf 'appimage: preflight: image tag: %s\n' "$image_tag"
+  printf 'appimage: preflight: pins: rustc %s, node %s, webkit2gtk-4.1 %s\n' \
+    "${RUST_VERSION:-<unset>}" "${NODE_VERSION:-<unset>}" "${WEBKIT2GTK_VERSION:-<not pinned>}"
+  if ! "$engine" image inspect "$image_tag" >/dev/null 2>&1; then
+    printf 'appimage: preflight: image %s is not present; a build would build it rather than reuse a stale image\n' "$image_tag"
+    exit 0
+  fi
+  preflight_out="$(mktemp -d "${TMPDIR:-/tmp}/heic-preflight.XXXXXX")"
+  trap 'rm -rf -- "$preflight_out"' EXIT
+  timeout --kill-after=10 300 "$engine" run --rm \
+    -v "$preflight_out:/out" \
+    -e "HIC_PIN_RUST_VERSION=${RUST_VERSION:-}" \
+    -e "HIC_PIN_NODE_VERSION=${NODE_VERSION:-}" \
+    -e "HIC_PIN_WEBKIT2GTK_VERSION=${WEBKIT2GTK_VERSION:-}" \
+    "$image_tag" bash -c "$toolchain_script"
+  echo "appimage: preflight: image $image_tag records the pinned toolchain"
+  exit 0
+fi
 
 pkg_dir="${CI_PACKAGE_DIR-}"
 created_pkg_dir=0
@@ -127,7 +232,7 @@ remove_tree() {
   rm -rf -- "$target" 2>/dev/null || true
   [[ -e "$target" ]] || return 0
   if "$engine" image inspect "$image_tag" >/dev/null 2>&1; then
-    "$engine" run --rm -v "$(dirname -- "$target"):/w" "$image_tag" \
+    timeout --kill-after=10 120 "$engine" run --rm -v "$(dirname -- "$target"):/w" "$image_tag" \
       bash -c 'rm -rf -- "/w/$1"' _ "$(basename -- "$target")" >/dev/null 2>&1 || true
   fi
   [[ ! -e "$target" ]]
@@ -158,8 +263,8 @@ echo "appimage: exporting HEAD $head_sha into $pkg_dir/src"
 git archive --format=tar HEAD | tar -xf - -C "$pkg_dir/src"
 
 if ! "$engine" image inspect "$image_tag" >/dev/null 2>&1; then
-  echo "==> Building image $image_tag from $image_digest"
-  "$engine" build \
+  echo "==> Building image $image_tag from $image_digest (content key $image_content_key)"
+  timeout --kill-after=10 3600 "$engine" build \
     --build-arg "BASE_IMAGE=$BASE_IMAGE" \
     -f scripts/appimage/Dockerfile \
     -t "$image_tag" \
@@ -169,14 +274,10 @@ fi
 run_script="$(cat <<'CONTAINER'
 set -euo pipefail
 cd /src
-{
-  echo "rustc: $(rustc --version)"
-  echo "cargo: $(cargo --version)"
-  echo "node: $(node --version)"
-  echo "npm: $(npm --version)"
-  echo "webkit2gtk-4.1: $(pkg-config --modversion webkit2gtk-4.1)"
-  echo "libclang: $(ldconfig -p 2>/dev/null | awk '/libclang/ { print $1; exit }')"
-} | tee /out/build-env.txt
+CONTAINER
+)"
+run_script+=$'\n'"$toolchain_script"
+run_script+="$(cat <<'CONTAINER'
 
 echo "==> npm ci"
 npm ci
@@ -199,10 +300,13 @@ CONTAINER
 )"
 
 echo "==> Container build from HEAD $head_sha"
-"$engine" run --name "$container_name" \
+timeout --kill-after=10 5400 "$engine" run --name "$container_name" \
   -v "$pkg_dir/src:/src" \
   -v "$pkg_dir/out:/out" \
   -w /src \
+  -e "HIC_PIN_RUST_VERSION=${RUST_VERSION:-}" \
+  -e "HIC_PIN_NODE_VERSION=${NODE_VERSION:-}" \
+  -e "HIC_PIN_WEBKIT2GTK_VERSION=${WEBKIT2GTK_VERSION:-}" \
   "$image_tag" bash -c "$run_script" 2>&1 | tee "$pkg_dir/build.log"
 
 built_appimage="$(find "$pkg_dir/out" -maxdepth 1 -type f -name '*.AppImage' | head -n 1)"
