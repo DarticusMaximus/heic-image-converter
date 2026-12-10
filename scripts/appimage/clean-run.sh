@@ -19,10 +19,14 @@ Launch the AppImage as an unprivileged user in the clean desktop image with the
 container's network removed, refuse to certify unless /sys/class/net lists only
 lo and an outbound probe fails, prove a window appears, then send ctrl+Return
 and prove the three fixtures convert to three valid JPEGs with the sources
-byte-identical. The app runs under strace with a network and execve trace; the
-app is stopped with SIGTERM and SIGKILLed after 10 s if it does not exit, and the
-host audits the trace for IP sockets. A trace that did not cover the app and a
-WebKit helper, or that names AF_INET/AF_INET6, fails the run.
+byte-identical. A root entrypoint starts the app as uid 1000 with setpriv and
+traces it from the root side; the trace lives in a root-owned directory the
+audited uid cannot write, and the container's self-report is streamed over its
+stdout. The host copies the trace out after the container exits, checks its
+SHA-256 and size against the root-side report, and refuses evidence it cannot
+attribute to the run. The app is stopped with SIGTERM and SIGKILLed after 10 s
+if it does not exit. A trace that did not cover the app and a WebKit helper, or
+that names AF_INET/AF_INET6, fails the run.
 
   --inject-network  Negative control, valid only alongside exactly one artifact
                     path. The run is identical except the app launch carries
@@ -36,15 +40,22 @@ WebKit helper, or that names AF_INET/AF_INET6, fails the run.
 
 Environment:
   HIC_CONTAINER_ENGINE  Container engine (default: docker, else podman).
-  HIC_TRACE_COPY        Host path to copy the audited trace to before the work
-                        directory is removed. The trace is kept only when this is
-                        set; nothing outside the run retains it otherwise.
+  HIC_TRACE_COPY        Host path to copy the audited trace to before the
+                        evidence directory is removed. The trace is kept only
+                        when this is set; nothing outside the run retains it
+                        otherwise.
+  HIC_FORGERY_CONTROL   Test-only negative control. When set to 1, the host
+                        replaces the copied trace with the committed clean trace
+                        before auditing it. A provenance-verified run must exit
+                        non-zero; exit 0 means forged evidence was accepted.
 
 The image installs ubuntu-desktop-minimal (the host libraries a stock Ubuntu
 24.04 desktop has), fuse3, xvfb, xdotool, strace, and fonts-dejavu-core. The
-container runs as uid 1000; FUSE mounts need SYS_ADMIN, which the default
-capability set drops, so the container adds that one capability. It runs with
---network none. The WebKit sandbox and the default seccomp profile stay enabled.
+container entrypoint runs as root so the tracer outranks the audited process;
+the app and its children run as uid 1000 through setpriv --clear-groups. FUSE
+mounts need SYS_ADMIN, which the default capability set drops, so the container
+adds that one capability. It runs with --network none. The WebKit sandbox and
+the default seccomp profile stay enabled.
 
 Tracing accommodation: the traced launch uses the AppImage runtime's
 extract-and-run mode (APPIMAGE_EXTRACT_AND_RUN=1). A setuid fusermount cannot
@@ -76,7 +87,7 @@ if [[ -z "$artifact" ]]; then
   exit 2
 fi
 
-for tool in realpath sha256sum awk stat wc grep; do
+for tool in realpath sha256sum awk stat wc grep od; do
   command -v "$tool" >/dev/null 2>&1 || die "clean-run: required host tool not found on PATH: $tool"
 done
 
@@ -148,12 +159,32 @@ image_id="$("$engine" image inspect --format '{{.Id}}' "$image_tag")"
 
 run_script="$(cat <<'CONTAINER'
 set -euo pipefail
-export HOME=/home/tester
-export XDG_RUNTIME_DIR=/run/user/1000
-export DISPLAY=:99
-cd "$HOME"
 
-echo "clean: user: $(id -un) (uid=$(id -u), gid=$(id -g))"
+app_uid=1000
+app_gid=1000
+app_home=/home/tester
+evidence=/run/hic-evidence
+trace=$evidence/hic-network.trace
+
+as_app() {
+  setpriv --reuid="$app_uid" --regid="$app_gid" --clear-groups -- "$@"
+}
+
+xdo() {
+  as_app env DISPLAY=:99 HOME="$app_home" XDG_RUNTIME_DIR=/run/user/1000 xdotool "$@"
+}
+
+if [[ "$(id -u)" -ne 0 ]]; then
+  echo "clean: refusing to certify: the entrypoint must run as root so the tracer outranks the audited uid, but it is $(id -un) (uid $(id -u))" >&2
+  exit 20
+fi
+if [[ ! "${HIC_RUN_NONCE:-}" =~ ^[0-9a-f]{32}$ ]]; then
+  echo "clean: refusing to certify: the host did not pass a run nonce; the report could not be attributed to this run" >&2
+  exit 20
+fi
+echo "clean: entrypoint: $(id -un) (uid=$(id -u), gid=$(id -g)); app: uid=$app_uid gid=$app_gid"
+
+install -d -m 0700 -o root -g root "$evidence"
 
 if ! fusermount3="$(command -v fusermount3)"; then
   echo "clean: missing prerequisite: fusermount3 is not on PATH; the AppImage runtime mounts its squashfs with it, so install fuse3" >&2
@@ -163,15 +194,14 @@ if [[ ! -e /dev/fuse ]]; then
   echo "clean: missing prerequisite: /dev/fuse does not exist; the AppImage runtime needs FUSE (pass --device /dev/fuse)" >&2
   exit 22
 fi
-if [[ ! -r /dev/fuse || ! -w /dev/fuse ]]; then
-  echo "clean: missing prerequisite: /dev/fuse is not readable and writable by $(id -un) (mode $(stat -c %A /dev/fuse)); the AppImage runtime needs FUSE" >&2
+if ! as_app test -r /dev/fuse || ! as_app test -w /dev/fuse; then
+  echo "clean: missing prerequisite: /dev/fuse is not readable and writable by uid $app_uid (mode $(stat -c %A /dev/fuse)); the AppImage runtime needs FUSE" >&2
   exit 23
 fi
-if ! { exec 9<>/dev/fuse; } 2>/dev/null; then
-  echo "clean: missing prerequisite: /dev/fuse could not be opened by $(id -un); FUSE is unusable" >&2
+if ! as_app bash -c 'exec 9<>/dev/fuse' 2>/dev/null; then
+  echo "clean: missing prerequisite: /dev/fuse could not be opened by uid $app_uid; FUSE is unusable" >&2
   exit 24
 fi
-exec 9>&-
 echo "clean: fusermount3: $fusermount3"
 
 net_entries="$(ls -1 /sys/class/net | sort | tr '\n' ' ')"
@@ -192,24 +222,26 @@ fi
 probe_detail="${probe_text//$'\n'/ }"
 echo "clean: probe to 1.1.1.1:443 did not connect: ${probe_detail:-<no output>}"
 
-if ! : > /work/writability-probe 2>/dev/null; then
-  echo "clean: the /work mount is not writable by $(id -un)" >&2
-  exit 42
+if as_app bash -c ": > $evidence/hic-probe" 2>/dev/null; then
+  echo "clean: refusing to certify: the audited uid $app_uid could write the evidence directory $evidence" >&2
+  rm -f -- "$evidence/hic-probe"
+  exit 43
 fi
-rm -f /work/writability-probe
-echo "clean: /work is writable by $(id -un)"
+evidence_probe=blocked
+echo "clean: $evidence is root-owned mode 0700; uid $app_uid cannot write the trace"
 
-app="$HOME/app.AppImage"
+app="$app_home/app.AppImage"
 cp /mnt/artifact "$app"
 chmod 0755 "$app"
 
-photos="$HOME/photos"
-mkdir -p "$photos"
+photos="$app_home/photos"
+install -d -m 0755 -o "$app_uid" -g "$app_gid" "$photos"
 cp /mnt/fixtures/photo.heic /mnt/fixtures/rotated.heic /mnt/fixtures/mix-08-screenshot.png "$photos/"
-sha256sum "$photos/photo.heic" "$photos/rotated.heic" "$photos/mix-08-screenshot.png" > "$HOME/source.sha256"
-echo "clean: staged artifact and 3 fixtures under $HOME"
+chown "$app_uid:$app_gid" "$photos/photo.heic" "$photos/rotated.heic" "$photos/mix-08-screenshot.png"
+sha256sum "$photos/photo.heic" "$photos/rotated.heic" "$photos/mix-08-screenshot.png" > "$evidence/sources.sha256"
+echo "clean: staged artifact and 3 fixtures under $app_home"
 
-Xvfb :99 -screen 0 1280x900x24 > "$HOME/xvfb.log" 2>&1 &
+Xvfb :99 -screen 0 1280x900x24 -ac > "$evidence/xvfb.log" 2>&1 &
 xvfb_pid=$!
 app_pid=""
 strace_pid=""
@@ -224,27 +256,27 @@ for _ in $(seq 1 100); do
   [[ -S /tmp/.X11-unix/X99 ]] && break
   if ! kill -0 "$xvfb_pid" 2>/dev/null; then
     echo "clean: Xvfb exited before the display was ready" >&2
-    cat "$HOME/xvfb.log" >&2 || true
+    cat "$evidence/xvfb.log" >&2 || true
     exit 25
   fi
   sleep 0.1
 done
-[[ -S /tmp/.X11-unix/X99 ]] || { echo "clean: Xvfb did not create a display socket" >&2; cat "$HOME/xvfb.log" >&2 || true; exit 25; }
+[[ -S /tmp/.X11-unix/X99 ]] || { echo "clean: Xvfb did not create a display socket" >&2; cat "$evidence/xvfb.log" >&2 || true; exit 25; }
 
 display_ready=0
 for _ in $(seq 1 100); do
-  if xdotool getdisplaygeometry >/dev/null 2>&1; then
+  if xdo getdisplaygeometry >/dev/null 2>&1; then
     display_ready=1
     break
   fi
   if ! kill -0 "$xvfb_pid" 2>/dev/null; then
     echo "clean: Xvfb exited before it accepted X connections" >&2
-    cat "$HOME/xvfb.log" >&2 || true
+    cat "$evidence/xvfb.log" >&2 || true
     exit 25
   fi
   sleep 0.1
 done
-[[ "$display_ready" -eq 1 ]] || { echo "clean: Xvfb did not accept X connections on :99" >&2; cat "$HOME/xvfb.log" >&2 || true; exit 25; }
+[[ "$display_ready" -eq 1 ]] || { echo "clean: Xvfb did not accept X connections on :99" >&2; cat "$evidence/xvfb.log" >&2 || true; exit 25; }
 echo "clean: Xvfb :99 ready"
 
 inject_state=no
@@ -271,10 +303,10 @@ tree_pids() {
 }
 
 find_app_pid() {
-  local pid exe
+  local pid argv0
   for pid in $(tree_pids "$strace_pid"); do
-    exe="$(readlink -f "/proc/$pid/exe" 2>/dev/null || true)"
-    if [[ "$exe" == */heic-image-converter ]]; then
+    argv0="$(tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null | head -n 1 || true)"
+    if [[ "$(basename -- "${argv0:-}")" == "heic-image-converter" ]]; then
       printf '%s\n' "$pid"
       return 0
     fi
@@ -282,9 +314,13 @@ find_app_pid() {
   return 1
 }
 
-APPIMAGE_EXTRACT_AND_RUN=1 strace -f -qq -e trace=network,execve -o /work/hic-network.trace \
-  bash -c "$launch_wrapper" hic-trace-launch "$app" "$photos" \
-  > "$HOME/app.log" 2> /work/hic-network.stderr &
+(
+  umask 077
+  exec env APPIMAGE_EXTRACT_AND_RUN=1 strace -f -qq -e trace=network,execve -o "$trace" \
+    setpriv --reuid="$app_uid" --regid="$app_gid" --clear-groups \
+    env HOME="$app_home" XDG_RUNTIME_DIR=/run/user/1000 DISPLAY=:99 \
+    bash -c "$launch_wrapper" hic-trace-launch "$app" "$photos"
+) > "$evidence/app.log" 2> "$evidence/hic-network.stderr" &
 strace_pid=$!
 start_ns="$(date +%s%N)"
 while :; do
@@ -292,50 +328,55 @@ while :; do
   [[ -z "$app_pid" ]] || break
   if ! kill -0 "$strace_pid" 2>/dev/null; then
     echo "clean: the traced launch exited before the app process started" >&2
-    cat "$HOME/app.log" >&2 || true
-    cat /work/hic-network.stderr >&2 || true
+    cat "$evidence/app.log" >&2 || true
+    cat "$evidence/hic-network.stderr" >&2 || true
     exit 30
   fi
   if (( ($(date +%s%N) - start_ns) / 1000000 >= 30000 )); then
     echo "clean: no heic-image-converter process appeared under the trace within 30 s" >&2
-    cat "$HOME/app.log" >&2 || true
-    cat /work/hic-network.stderr >&2 || true
+    cat "$evidence/app.log" >&2 || true
+    cat "$evidence/hic-network.stderr" >&2 || true
     exit 30
   fi
   sleep 0.25
 done
 launch_strace_pid=$strace_pid
-echo "clean: launched under strace (strace pid $strace_pid, app pid $app_pid) from / with $photos"
+app_uid_seen="$(awk '/^Uid:/ { print $2; exit }' "/proc/$app_pid/status" 2>/dev/null || true)"
+if [[ "$app_uid_seen" != "$app_uid" ]]; then
+  echo "clean: refusing to certify: the app process $app_pid runs as uid ${app_uid_seen:-unknown}, not $app_uid" >&2
+  exit 27
+fi
+echo "clean: launched under strace (strace pid $strace_pid, app pid $app_pid at uid $app_uid_seen) from / with $photos"
 window_id=""
 while :; do
   if ! kill -0 "$app_pid" 2>/dev/null; then
     echo "clean: the app exited before a window appeared" >&2
-    cat "$HOME/app.log" >&2 || true
+    cat "$evidence/app.log" >&2 || true
     exit 30
   fi
-  window_id="$(xdotool search --name 'HEIC Image Converter' 2>/dev/null | head -n 1 || true)"
+  window_id="$(xdo search --name 'HEIC Image Converter' 2>/dev/null | head -n 1 || true)"
   [[ -z "$window_id" ]] || break
   now_ns="$(date +%s%N)"
   if (( (now_ns - start_ns) / 1000000 >= 60000 )); then
     echo "clean: no window titled \"HEIC Image Converter\" appeared within 60 s" >&2
-    cat "$HOME/app.log" >&2 || true
+    cat "$evidence/app.log" >&2 || true
     exit 31
   fi
   sleep 0.25
 done
 end_ns="$(date +%s%N)"
 window_wait_s="$(awk -v ms=$(( (end_ns - start_ns) / 1000000 )) 'BEGIN { printf "%.1f", ms / 1000 }')"
-window_title="$(xdotool getwindowname "$window_id" 2>/dev/null || printf 'unknown')"
+window_title="$(xdo getwindowname "$window_id" 2>/dev/null || printf 'unknown')"
 echo "clean: window appeared: \"$window_title\" after ${window_wait_s}s"
 
 # Under Xvfb there is no window manager, so windowactivate cannot work: input
 # focus is set directly with windowfocus and then read back.
 focus_window() {
   local ids id focused
-  mapfile -t ids < <(xdotool search --name 'HEIC Image Converter' 2>/dev/null || true)
+  mapfile -t ids < <(xdo search --name 'HEIC Image Converter' 2>/dev/null || true)
   for id in "${ids[@]}"; do
-    if xdotool windowfocus "$id" 2>/dev/null; then
-      focused="$(xdotool getwindowfocus 2>/dev/null || true)"
+    if xdo windowfocus "$id" 2>/dev/null; then
+      focused="$(xdo getwindowfocus 2>/dev/null || true)"
       if [[ "$focused" == "$id" ]]; then
         window_id="$id"
         return 0
@@ -349,8 +390,8 @@ focus_method="windowfocus"
 focus_deadline_ns="$(( $(date +%s%N) + 10000000000 ))"
 until focus_window; do
   if (( $(date +%s%N) >= focus_deadline_ns )); then
-    echo "clean: could not focus the window (xdotool windowfocus); getwindowfocus reports \"$(xdotool getwindowfocus 2>/dev/null || printf 'none')\"" >&2
-    cat "$HOME/app.log" >&2 || true
+    echo "clean: could not focus the window (xdotool windowfocus); getwindowfocus reports \"$(xdo getwindowfocus 2>/dev/null || printf 'none')\"" >&2
+    cat "$evidence/app.log" >&2 || true
     exit 32
   fi
   sleep 0.25
@@ -386,16 +427,16 @@ while :; do
     if (( sends == 0 ? elapsed_ns >= 2000000000 : now_ns - last_send_ns >= 8000000000 )); then
       if ! kill -0 "$app_pid" 2>/dev/null; then
         echo "clean: the app exited before writing any output" >&2
-        cat "$HOME/app.log" >&2 || true
+        cat "$evidence/app.log" >&2 || true
         exit 33
       fi
       if ! focus_window; then
         echo "clean: lost window focus before sending ctrl+Return" >&2
         exit 32
       fi
-      if ! xdotool key --clearmodifiers ctrl+Return 2>/dev/null; then
+      if ! xdo key --clearmodifiers ctrl+Return 2>/dev/null; then
         echo "clean: xdotool key --clearmodifiers ctrl+Return failed" >&2
-        cat "$HOME/app.log" >&2 || true
+        cat "$evidence/app.log" >&2 || true
         exit 34
       fi
       sends=$((sends + 1))
@@ -414,7 +455,7 @@ while :; do
         echo "clean:   $name: missing" >&2
       fi
     done
-    cat "$HOME/app.log" >&2 || true
+    cat "$evidence/app.log" >&2 || true
     exit 35
   fi
   sleep 0.25
@@ -426,7 +467,7 @@ for name in "${expected[@]}"; do
   file="$photos/$name"
   if [[ ! -s "$file" || "$(jpeg_magic "$file")" != "ffd8ff" ]]; then
     echo "clean: output $name is missing, empty, or does not begin with FF D8 FF (magic $(jpeg_magic "$file"))" >&2
-    cat "$HOME/app.log" >&2 || true
+    cat "$evidence/app.log" >&2 || true
     exit 36
   fi
   outputs=$((outputs + 1))
@@ -441,14 +482,14 @@ still_running() {
 }
 
 sources=changed
-if sha256sum --quiet -c "$HOME/source.sha256" >/dev/null 2>&1; then
+if sha256sum --quiet -c "$evidence/sources.sha256" >/dev/null 2>&1; then
   sources=unchanged
 fi
 
 alive=no
 if ! still_running "$app_pid"; then
   echo "clean: the app exited before shutdown (process $app_pid is no longer running, so no SIGTERM was sent)" >&2
-  cat "$HOME/app.log" >&2 || true
+  cat "$evidence/app.log" >&2 || true
   exit 37
 fi
 alive=yes
@@ -501,78 +542,147 @@ strace_wait_s="$(awk -v ms=$(( ($(date +%s%N) - strace_start_ns) / 1000000 )) 'B
 wait "$strace_pid" || app_status=$?
 strace_pid=""
 
-{
-  echo "user=$(id -un)"
-  echo "uid=$(id -u)"
-  echo "fusermount3=$fusermount3"
-  echo "interface=$net_entries"
-  echo "probe=$probe"
-  echo "probe_detail=$probe_detail"
-  echo "inject=$inject_state"
-  echo "window_title=$window_title"
-  echo "window_id=$window_id"
-  echo "window_wait_s=$window_wait_s"
-  echo "focus_method=$focus_method"
-  echo "sends=$sends"
-  echo "conversion_s=$conversion_s"
-  echo "outputs=$outputs"
-  echo "output1=$output1"
-  echo "output2=$output2"
-  echo "output3=$output3"
-  echo "sources=$sources"
-  echo "alive=$alive"
-  echo "shutdown=$shutdown"
-  echo "shutdown_s=$shutdown_s"
-  echo "strace_stop=$strace_stop"
-  echo "strace_wait_s=$strace_wait_s"
-  echo "strace_pid=$launch_strace_pid"
-  echo "app_status=$app_status"
-} > "$HOME/result.txt"
+if [[ ! -f "$trace" ]]; then
+  echo "clean: the traced run did not write the trace at $trace" >&2
+  exit 44
+fi
+trace_owner="$(stat -c %u:%g -- "$trace")"
+trace_mode="$(stat -c %a -- "$trace")"
+trace_size="$(stat -c %s -- "$trace")"
+trace_sha256="$(sha256sum -- "$trace" | awk '{ print $1 }')"
+trace_lines="$(wc -l < "$trace" | tr -d ' ')"
+evidence_dir_mode="$(stat -c %a -- "$evidence")"
+strace_err_sha256="$(sha256sum -- "$evidence/hic-network.stderr" | awk '{ print $1 }')"
+strace_err_size="$(stat -c %s -- "$evidence/hic-network.stderr")"
+if [[ "$trace_owner" != "0:0" || "$trace_mode" != "600" ]]; then
+  echo "clean: refusing to certify: the trace is owned $trace_owner mode $trace_mode, not root mode 600" >&2
+  exit 45
+fi
+if [[ "$evidence_dir_mode" != "700" ]]; then
+  echo "clean: refusing to certify: the evidence directory is mode $evidence_dir_mode, not 700" >&2
+  exit 45
+fi
+
+app_user="$(as_app id -un)"
 echo "clean: converted 3 fixtures to JPEGs in ${conversion_s}s after $sends ctrl+Return send(s); app shutdown: $shutdown after ${shutdown_s}s; strace: $strace_stop after ${strace_wait_s}s (strace wait status $app_status)"
+
+echo "clean: HIC-EVIDENCE-BEGIN"
+echo "run_nonce=$HIC_RUN_NONCE"
+echo "container_uid=$(id -u)"
+echo "app_user=$app_user"
+echo "app_uid=$app_uid_seen"
+echo "fusermount3=$fusermount3"
+echo "interface=$net_entries"
+echo "probe=$probe"
+echo "probe_detail=$probe_detail"
+echo "inject=$inject_state"
+echo "window_title=$window_title"
+echo "window_id=$window_id"
+echo "window_wait_s=$window_wait_s"
+echo "focus_method=$focus_method"
+echo "sends=$sends"
+echo "conversion_s=$conversion_s"
+echo "outputs=$outputs"
+echo "output1=$output1"
+echo "output2=$output2"
+echo "output3=$output3"
+echo "sources=$sources"
+echo "alive=$alive"
+echo "shutdown=$shutdown"
+echo "shutdown_s=$shutdown_s"
+echo "strace_stop=$strace_stop"
+echo "strace_wait_s=$strace_wait_s"
+echo "strace_pid=$launch_strace_pid"
+echo "app_status=$app_status"
+echo "evidence_dir=$evidence"
+echo "evidence_dir_mode=$evidence_dir_mode"
+echo "evidence_probe=$evidence_probe"
+echo "trace_path=$trace"
+echo "trace_sha256=$trace_sha256"
+echo "trace_size=$trace_size"
+echo "trace_lines=$trace_lines"
+echo "trace_owner=$trace_owner"
+echo "trace_mode=$trace_mode"
+echo "strace_err_sha256=$strace_err_sha256"
+echo "strace_err_size=$strace_err_size"
+echo "clean: HIC-EVIDENCE-END"
 CONTAINER
 )"
 
+run_nonce="$(od -An -tx1 -N16 /dev/urandom | tr -d ' \n')"
+[[ "$run_nonce" =~ ^[0-9a-f]{32}$ ]] || die "clean-run: could not generate a run nonce"
+
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/heic-clean.XXXXXX")"
-work_dir="$(mktemp -d "${TMPDIR:-/tmp}/heic-clean-work.XXXXXX")"
-chmod 0777 -- "$work_dir"
-echo "clean-run: work directory: $work_dir (mounted at /work)"
+echo "clean-run: evidence directory: $tmp (root-owned inside the container)"
 container_name="heic-clean-$$"
 cleanup() {
   local status=$?
   trap - EXIT
   "$engine" rm -f "$container_name" >/dev/null 2>&1 || true
-  rm -rf -- "$tmp" "$work_dir" 2>/dev/null || true
+  rm -rf -- "$tmp" 2>/dev/null || true
   exit "$status"
 }
 trap cleanup EXIT
 
-echo "==> Clean-box launch as uid 1000 with --network none"
+echo "==> Clean-box launch: root entrypoint, app as uid 1000, --network none"
 if (( inject_network )); then
   echo "==> Injected network control: the app launch carries LD_PRELOAD=/usr/local/lib/hic-inject-connect.so"
 fi
+run_status=0
 "$engine" run --name "$container_name" \
   --network none \
-  --user 1000:1000 \
   --device /dev/fuse \
   --cap-add SYS_ADMIN \
-  -e HOME=/home/tester \
-  -e XDG_RUNTIME_DIR=/run/user/1000 \
-  -e DISPLAY=:99 \
   -e HIC_INJECT_NETWORK="$inject_network" \
+  -e HIC_RUN_NONCE="$run_nonce" \
   -v "$artifact_abs:/mnt/artifact:ro" \
   -v "$fixtures_dir:/mnt/fixtures:ro" \
-  -v "$work_dir:/work" \
-  "$image_tag" bash -c "$run_script"
+  "$image_tag" bash -c "$run_script" \
+  2> "$tmp/container.stderr" | tee "$tmp/container.stdout" || run_status=$?
 
-"$engine" cp "$container_name:/home/tester/result.txt" "$tmp/result.txt" >/dev/null 2>&1 \
-  || die "clean-run: the container did not write a result file"
+if (( run_status != 0 )); then
+  echo "clean-run: the container exited $run_status without a certifiable run" >&2
+  sed 's/^/container: /' "$tmp/container.stderr" >&2 || true
+  exit "$run_status"
+fi
+
+begin_count="$(grep -c -x 'clean: HIC-EVIDENCE-BEGIN' "$tmp/container.stdout" || true)"
+end_count="$(grep -c -x 'clean: HIC-EVIDENCE-END' "$tmp/container.stdout" || true)"
+if [[ "$begin_count" != "1" || "$end_count" != "1" ]]; then
+  sed 's/^/container: /' "$tmp/container.stdout" >&2 || true
+  die "clean-run: the container did not report exactly one evidence block (begin=$begin_count end=$end_count); refusing evidence the host cannot attribute to this run"
+fi
+evidence_block="$(awk '
+  /^clean: HIC-EVIDENCE-BEGIN$/ { inside = 1; next }
+  /^clean: HIC-EVIDENCE-END$/ { inside = 0; next }
+  inside { print }
+' "$tmp/container.stdout")"
+
+duplicate_fields="$(printf '%s\n' "$evidence_block" | sed -n 's/^\([a-z0-9_]*\)=.*/\1/p' | sort | uniq -d)"
+[[ -z "$duplicate_fields" ]] || die "clean-run: the container reported duplicate evidence fields ($(printf '%s' "$duplicate_fields" | tr '\n' ' ')); refusing ambiguous evidence"
+
+required_fields=(
+  run_nonce container_uid app_user app_uid fusermount3 interface probe
+  inject window_title window_id window_wait_s focus_method sends conversion_s
+  outputs output1 output2 output3 sources alive shutdown shutdown_s
+  strace_stop strace_wait_s strace_pid app_status evidence_dir evidence_dir_mode
+  evidence_probe trace_path trace_sha256 trace_size trace_lines trace_owner
+  trace_mode strace_err_sha256 strace_err_size
+)
+for field in "${required_fields[@]}"; do
+  if ! printf '%s\n' "$evidence_block" | grep -q "^$field="; then
+    die "clean-run: the container's evidence block is missing the field $field; refusing evidence the host cannot attribute to this run"
+  fi
+done
 
 result_value() {
-  sed -n "s/^$1=//p" "$tmp/result.txt" | head -n 1
+  printf '%s\n' "$evidence_block" | sed -n "s/^$1=//p" | head -n 1
 }
 
-user="$(result_value user)"
-user_uid="$(result_value uid)"
+nonce="$(result_value run_nonce)"
+container_uid="$(result_value container_uid)"
+user="$(result_value app_user)"
+user_uid="$(result_value app_uid)"
 fusermount_path="$(result_value fusermount3)"
 interface="$(result_value interface)"
 probe="$(result_value probe)"
@@ -595,7 +705,20 @@ strace_stop="$(result_value strace_stop)"
 strace_wait_s="$(result_value strace_wait_s)"
 strace_pid="$(result_value strace_pid)"
 app_status="$(result_value app_status)"
+evidence_dir="$(result_value evidence_dir)"
+evidence_dir_mode="$(result_value evidence_dir_mode)"
+evidence_probe="$(result_value evidence_probe)"
+trace_path="$(result_value trace_path)"
+trace_sha256="$(result_value trace_sha256)"
+trace_size="$(result_value trace_size)"
+trace_lines_reported="$(result_value trace_lines)"
+trace_owner="$(result_value trace_owner)"
+trace_mode="$(result_value trace_mode)"
+strace_err_sha256="$(result_value strace_err_sha256)"
+strace_err_size="$(result_value strace_err_size)"
 
+[[ "$nonce" == "$run_nonce" ]] || die "clean-run: the container's evidence block names run nonce ${nonce:-none}, not this run's $run_nonce; refusing a report the host cannot attribute to this run"
+[[ "$container_uid" == "0" ]] || die "clean-run: the container entrypoint did not report root (container_uid=${container_uid:-none}); the tracer did not outrank the audited uid"
 [[ "$user_uid" == "1000" ]] || die "clean-run: expected the app to run as uid 1000, but the result reported uid ${user_uid:-unknown}"
 [[ "$interface" == "lo" ]] || die "clean-run: refusing to certify: the container network was not sealed; /sys/class/net listed \"${interface:-nothing}\""
 [[ "$probe" == "unreachable" ]] || die "clean-run: refusing to certify: the outbound probe to 1.1.1.1:443 succeeded inside the container"
@@ -612,6 +735,36 @@ case "$strace_stop" in
   exited | sigterm | sigkill) ;;
   *) die "clean-run: the container reported an unknown strace stop state: ${strace_stop:-none}" ;;
 esac
+[[ "$evidence_probe" == "blocked" ]] || die "clean-run: the container did not prove the audited uid cannot write the evidence directory (evidence_probe=${evidence_probe:-none})"
+[[ "$evidence_dir_mode" == "700" ]] || die "clean-run: the evidence directory is mode ${evidence_dir_mode:-none}, not 700"
+[[ "$trace_owner" == "0:0" ]] || die "clean-run: the trace is owned ${trace_owner:-none}, not root; the audited uid could have written it"
+[[ "$trace_mode" == "600" ]] || die "clean-run: the trace is mode ${trace_mode:-none}, not 600"
+[[ "$evidence_dir" == "/run/hic-evidence" ]] || die "clean-run: the evidence directory is ${evidence_dir:-none}, not /run/hic-evidence"
+[[ "$trace_path" == "$evidence_dir/hic-network.trace" ]] || die "clean-run: the trace path is ${trace_path:-none}, not in the root-owned evidence directory $evidence_dir"
+
+trace_file="$tmp/hic-network.trace"
+"$engine" cp "$container_name:$trace_path" "$trace_file" >/dev/null 2>&1 \
+  || die "clean-run: could not copy the trace out of the container at $trace_path"
+[[ -f "$trace_file" && ! -L "$trace_file" ]] || die "clean-run: the copied trace is not a regular file: $trace_file"
+strace_err_file="$tmp/hic-network.stderr"
+"$engine" cp "$container_name:$evidence_dir/hic-network.stderr" "$strace_err_file" >/dev/null 2>&1 \
+  || die "clean-run: could not copy the trace stderr out of the container"
+
+if [[ "${HIC_FORGERY_CONTROL:-0}" == "1" ]]; then
+  cp -- scripts/appimage/tests/trace-clean.txt "$trace_file" || die "clean-run: forgery control could not replace the copied trace"
+  echo "clean-run: forgery control: replaced $trace_file with a forged clean trace; the provenance check must refuse it" >&2
+fi
+
+host_trace_sha="$(sha256sum -- "$trace_file" | awk '{ print $1 }')"
+host_trace_size="$(stat -c %s -- "$trace_file")"
+host_trace_lines="$(wc -l < "$trace_file" | tr -d ' ')"
+[[ "$host_trace_sha" == "$trace_sha256" ]] || die "clean-run: refusing the trace: its SHA-256 on the host ($host_trace_sha) does not match the root-side hash the container reported ($trace_sha256); the evidence cannot be attributed to this run"
+[[ "$host_trace_size" == "$trace_size" ]] || die "clean-run: refusing the trace: its size on the host ($host_trace_size) does not match the root-side report ($trace_size)"
+[[ "$host_trace_lines" == "$trace_lines_reported" ]] || die "clean-run: refusing the trace: its line count on the host ($host_trace_lines) does not match the root-side report ($trace_lines_reported)"
+host_strace_err_sha="$(sha256sum -- "$strace_err_file" | awk '{ print $1 }')"
+host_strace_err_size="$(stat -c %s -- "$strace_err_file")"
+[[ "$host_strace_err_sha" == "$strace_err_sha256" ]] || die "clean-run: refusing the trace diagnostics: their SHA-256 on the host ($host_strace_err_sha) does not match the root-side report ($strace_err_sha256)"
+[[ "$host_strace_err_size" == "$strace_err_size" ]] || die "clean-run: refusing the trace diagnostics: their size on the host ($host_strace_err_size) does not match the root-side report ($strace_err_size)"
 
 shutdown_summary="SIGTERM, exited in ${shutdown_s}s"
 case "$shutdown_state" in
@@ -621,21 +774,17 @@ case "$shutdown_state" in
   *) die "clean-run: the container reported an unknown shutdown state: $shutdown_state" ;;
 esac
 
-trace_file="$work_dir/hic-network.trace"
-trace_stderr="$work_dir/hic-network.stderr"
-[[ -f "$trace_file" ]] || die "clean-run: the traced run did not write $trace_file"
-
-if [[ -s "$trace_stderr" ]] && grep -q '^strace: ' "$trace_stderr"; then
+if [[ -s "$strace_err_file" ]] && grep -q '^strace: ' "$strace_err_file"; then
   echo "clean-run: strace reported an error, so the trace cannot be trusted:" >&2
-  grep '^strace: ' "$trace_stderr" >&2 || true
+  grep '^strace: ' "$strace_err_file" >&2 || true
   exit 1
 fi
 
 audit_status=0
 audit_output="$(scripts/appimage/network-audit.sh "$trace_file" 2>&1)" || audit_status=$?
 audit_line="$(printf '%s\n' "$audit_output" | head -n 1)"
-trace_sha="$(sha256sum -- "$trace_file" | awk '{ print $1 }')"
-trace_lines="$(wc -l < "$trace_file" | tr -d ' ')"
+trace_sha="$host_trace_sha"
+trace_lines="$host_trace_lines"
 trace_copy=""
 if [[ -n "${HIC_TRACE_COPY-}" ]]; then
   trace_copy="$(realpath -m -- "$HIC_TRACE_COPY")"
@@ -650,7 +799,7 @@ echo "image: $image_tag"
 echo "image id: $image_id"
 echo "base image digest: $image_digest"
 echo "runtime: $runtime_version"
-echo "user: $user (uid $user_uid, non-root)"
+echo "container entrypoint: root (uid $container_uid); app: $user (uid $user_uid)"
 echo "fusermount3: $fusermount_path"
 echo "launch: extract-and-run (APPIMAGE_EXTRACT_AND_RUN=1, FUSE launch not traceable under ptrace)"
 echo "network: none (--network none)"
@@ -670,8 +819,10 @@ echo "sources unchanged"
 echo "alive: $alive (after the output and source checks)"
 echo "shutdown: $shutdown_summary (strace wait status $app_status)"
 echo "strace: $strace_stop after ${strace_wait_s}s (pid $strace_pid)"
-echo "trace: $trace_file"
-echo "trace sha256: $trace_sha"
+echo "evidence: $evidence_dir (root-owned mode $evidence_dir_mode; uid $user_uid cannot write it: $evidence_probe)"
+echo "trace: $trace_file (copied from the container after exit)"
+echo "trace owner: $trace_owner mode $trace_mode"
+echo "trace sha256: $trace_sha (matches the root-side report)"
 echo "trace lines: $trace_lines"
 [[ -z "$trace_copy" ]] || echo "trace copy: $trace_copy"
 echo "$audit_line"
@@ -697,4 +848,4 @@ if (( inject_network )); then
   exit 1
 fi
 
-echo "clean-run: PASS (network sealed: interface $interface, probe unreachable; window \"$window_title\" after ${window_wait_s}s; 3 JPEGs in ${conversion_s}s; sources untouched; shutdown $shutdown_summary; trace audited)"
+echo "clean-run: PASS (network sealed: interface $interface, probe unreachable; window \"$window_title\" after ${window_wait_s}s; 3 JPEGs in ${conversion_s}s; sources untouched; shutdown $shutdown_summary; trace root-owned, hash-verified, audited)"
