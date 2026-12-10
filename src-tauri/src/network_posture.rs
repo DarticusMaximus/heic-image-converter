@@ -13,19 +13,19 @@
 //!   e.g. `src-tauri/vendor/heif-rs/Cargo.toml`) is parsed structurally and its
 //!   normal tables scanned; a build-only table such as the vendored wrapper's
 //!   `ureq` is a build-time fact and is accepted.
-//! - Rust source: every Rust source under every compiled target's source
-//!   directory is scanned, whether or not anything references it. The targets
-//!   come from `cargo metadata`: the root crate and every path package whose
+//! - Rust source: every Rust source under every compiled target's **package
+//!   tree** is scanned, whether or not anything references it. The targets come
+//!   from `cargo metadata`: the root crate and every path package whose
 //!   `source` is null (the vendored `[patch.crates-io]` crates), taking each
 //!   target whose kind is compiled (lib/bin/`custom-build`, including the
 //!   crate-type-only kinds) and skipping test, bench and example targets so
 //!   test-only code is not treated as shipped. For each compiled target the
 //!   target's own `src_path` is read whatever its extension, and every `.rs`
-//!   file under the target's source directory is read (for the root lib/bin
-//!   that is `src-tauri/src`; for a build script it is the package directory,
-//!   with the Cargo `target/` directory and the `tests`, `benches` and
-//!   `examples` trees pruned). Every file is parsed with `syn` and token-scanned
-//!   as Rust, and files are deduplicated by canonical path.
+//!   file under the target's package directory is read — not just the target's
+//!   `src` subtree — with `target/`, `tests/`, `benches/`, `examples/`, `.git/`,
+//!   `node_modules/` and fixture data trees pruned. Every file is parsed with
+//!   `syn` and token-scanned as Rust, and files are deduplicated by canonical
+//!   path.
 //!
 //!   A literal `include!` target is followed recursively, whatever its
 //!   extension, from the directory of the file that names it, so a generated
@@ -45,13 +45,22 @@
 //!   being skipped. A literal `include!` whose target does not exist, and a
 //!   scanned file that cannot be read or parsed, fail the gate naming the file.
 //!
+//!   A literal `#[path = "…"]` on a file-backed `mod` is followed too, relative
+//!   to the declaring file's directory, whatever the target's extension and
+//!   including a `path` nested in `cfg_attr`. Every cfg-selected candidate that
+//!   exists is read; a missing literal `#[path]` target fails closed only when
+//!   the declaration is not gated by `#[cfg]`/`#[cfg_attr]`. Ordinary
+//!   `mod name;` is not resolved by name: the package-tree walk already scans
+//!   every `.rs` under the package.
+//!
 //!   Because the scan is over the directory tree, reachability is irrelevant: a
 //!   decoy layout, an unreferenced file, a raw identifier, a `#[path]`
-//!   attribute, a `cfg_attr` predicate or a module the old resolver would have
-//!   placed in the wrong directory cannot hide a file that is on disk under a
-//!   compiled target's source directory. The module itself is excluded by the
-//!   path `file!()` reports, not by its name. Not covered: code produced by
-//!   macro expansion (a `macro_rules!` body that emits `mod`/`include!`, or a
+//!   attribute placed outside `src/`, a `cfg_attr` predicate or a module the old
+//!   resolver would have placed in the wrong directory cannot hide a file that
+//!   is on disk under a compiled target's package tree, and a `#[path]` target
+//!   outside the package is followed. The module itself is excluded by the path
+//!   `file!()` reports, not by its name. Not covered: code produced by macro
+//!   expansion (a `macro_rules!` body that emits `mod`/`include!`, or a
 //!   build-script-written file), an `include!` whose argument is computed
 //!   (`concat!`, `env!`, …) rather than a string literal, and test/bench/example
 //!   sources, which are not shipped. Source the static parse cannot name is
@@ -706,11 +715,13 @@ fn path_package_manifests(metadata_json: &str) -> Result<Vec<String>, Vec<String
 }
 
 /// A compiled target's source surface: the target's own source file (whatever
-/// its extension) plus the directory whose `.rs` files are scanned in full.
+/// its extension) plus the package directory whose `.rs` files are scanned in
+/// full. The package tree, not just the target's `src` directory, is scanned so
+/// a `#[path]` module placed beside `src/` is still seen on disk.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ScanTarget {
     own_file: PathBuf,
-    source_directory: PathBuf,
+    package_directory: PathBuf,
     build_script: bool,
 }
 
@@ -718,10 +729,21 @@ struct ScanTarget {
 /// skipped so test, bench and example sources are not scanned as product code.
 const SKIPPED_TARGET_KINDS: [&str; 3] = ["test", "bench", "example"];
 
-/// Directories pruned while scanning a target's source tree: the Cargo build
-/// directory (generated output, not source) and the test/bench/example trees
-/// (not shipped).
-const PRUNED_SOURCE_DIRECTORIES: [&str; 5] = ["target", "tests", "benches", "examples", ".git"];
+/// Directories pruned while scanning a package tree: the Cargo build directory
+/// and installed dependencies (generated/third-party), the test/bench/example
+/// trees (not shipped), and fixture data trees (not source).
+const PRUNED_SOURCE_DIRECTORIES: [&str; 10] = [
+    "target",
+    "tests",
+    "benches",
+    "examples",
+    ".git",
+    "node_modules",
+    "fixtures",
+    "fixture",
+    "testdata",
+    "test-data",
+];
 
 fn target_is_compiled(target: &serde_json::Value) -> bool {
     target
@@ -747,16 +769,16 @@ fn target_is_build_script(target: &serde_json::Value) -> bool {
         })
 }
 
-fn scan_target(path: PathBuf, source_directory: PathBuf, build_script: bool) -> ScanTarget {
+fn scan_target(path: PathBuf, package_directory: PathBuf, build_script: bool) -> ScanTarget {
     ScanTarget {
         own_file: path,
-        source_directory,
+        package_directory,
         build_script,
     }
 }
 
 /// The compiled targets of every path package (`source` is null): each
-/// compiled target's own source plus its source directory, and each package's
+/// compiled target's own source plus its package directory, and each package's
 /// build script (the metadata `build` path when set, otherwise a
 /// beside-the-manifest `build.rs`). Test, bench and example targets are
 /// skipped, so only code that ships is scanned.
@@ -807,6 +829,10 @@ fn path_package_scan_targets(metadata_json: &str) -> Result<Vec<ScanTarget>, Vec
                 "{manifest_path}: a path package has an empty target list; failing closed"
             )]);
         }
+        let package_directory = Path::new(manifest_path)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
         for target in package_targets {
             if !target_is_compiled(target) {
                 continue;
@@ -817,28 +843,21 @@ fn path_package_scan_targets(metadata_json: &str) -> Result<Vec<ScanTarget>, Vec
                 )]);
             };
             let path = PathBuf::from(src_path);
-            let directory = path
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| PathBuf::from("."));
-            targets.insert((path, directory, target_is_build_script(target)));
+            targets.insert((
+                path,
+                package_directory.clone(),
+                target_is_build_script(target),
+            ));
         }
 
         match package.get("build").and_then(serde_json::Value::as_str) {
             Some(build) => {
-                let path = PathBuf::from(build);
-                let directory = path
-                    .parent()
-                    .map(Path::to_path_buf)
-                    .unwrap_or_else(|| PathBuf::from("."));
-                targets.insert((path, directory, true));
+                targets.insert((PathBuf::from(build), package_directory, true));
             }
             None => {
-                if let Some(directory) = Path::new(manifest_path).parent() {
-                    let candidate = directory.join("build.rs");
-                    if candidate.is_file() {
-                        targets.insert((candidate, directory.to_path_buf(), true));
-                    }
+                let candidate = package_directory.join("build.rs");
+                if candidate.is_file() {
+                    targets.insert((candidate, package_directory, true));
                 }
             }
         }
@@ -930,9 +949,63 @@ fn collect_use_bindings(tree: &syn::UseTree, bindings: &mut Vec<(String, String)
     }
 }
 
-/// One parsed source file's `include!` calls, resolved against that file's
-/// position. There is no module resolution here: files are scanned because they
-/// are on disk, and only literal `include!` targets add another file.
+/// Every literal in a `#[path = "…"]` attribute, including one supplied through
+/// `cfg_attr` (`#[cfg_attr(unix, path = "x.rs")]`), returned as a list rather
+/// than a single value. `syn` hands the attribute back as a structured meta
+/// tree, so neither quote style nor spacing can hide it, and a nested
+/// `cfg_attr` is descended rather than left unread. All alternatives are
+/// returned because a set of cfg-selected paths has no single correct answer
+/// without evaluating the configuration; every target that exists is followed,
+/// which is the safe over-approximation for a tripwire.
+fn path_attribute_candidates(attributes: &[syn::Attribute]) -> Vec<String> {
+    let mut candidates = Vec::new();
+    for attribute in attributes {
+        collect_meta_path_values(&attribute.meta, &mut candidates);
+    }
+    candidates
+}
+
+/// Collects every `path = "…"` value inside one `syn::Meta`, descending
+/// `cfg_attr` lists recursively. `cfg_attr(predicate, …)` puts its predicate
+/// first and its conditional attributes after it, so the predicate is skipped.
+fn collect_meta_path_values(meta: &syn::Meta, candidates: &mut Vec<String>) {
+    match meta {
+        syn::Meta::NameValue(named) if named.path.is_ident("path") => {
+            if let syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(literal),
+                ..
+            }) = &named.value
+            {
+                candidates.push(literal.value());
+            }
+        }
+        syn::Meta::List(list) if list.path.is_ident("cfg_attr") => {
+            let Ok(nested) = list.parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            ) else {
+                return;
+            };
+            for meta in nested.iter().skip(1) {
+                collect_meta_path_values(meta, candidates);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a module declaration is gated by `#[cfg(…)]` or `#[cfg_attr(…)]`, so
+/// a missing `#[path]` target may mean the module was compiled out rather than
+/// lost.
+fn is_cfg_gated(attributes: &[syn::Attribute]) -> bool {
+    attributes
+        .iter()
+        .any(|attribute| attribute.path().is_ident("cfg") || attribute.path().is_ident("cfg_attr"))
+}
+
+/// One parsed source file's literal `include!` targets and literal `#[path]`
+/// modules, resolved against that file's position. Ordinary `mod name;`
+/// declarations are not resolved: the package-tree walk already scans every
+/// `.rs` under the package, and only literal paths add a file outside it.
 struct IncludeCollector<'a> {
     walk: &'a mut SourceWalk,
     file: String,
@@ -941,6 +1014,26 @@ struct IncludeCollector<'a> {
 }
 
 impl<'ast> Visit<'ast> for IncludeCollector<'_> {
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if item.content.is_none() {
+            let name = item.ident.unraw().to_string();
+            let candidates = path_attribute_candidates(&item.attrs);
+            let mut followed = false;
+            for candidate in &candidates {
+                let path = self.file_directory.join(candidate);
+                if path.is_file() {
+                    self.walk.scan_file(&path);
+                    followed = true;
+                }
+            }
+            if !followed && !candidates.is_empty() && !is_cfg_gated(&item.attrs) {
+                self.walk
+                    .missing_path_target(&self.file, &name, &candidates, &self.file_directory);
+            }
+        }
+        syn::visit::visit_item_mod(self, item);
+    }
+
     fn visit_macro(&mut self, invocation: &'ast syn::Macro) {
         let called = invocation
             .path
@@ -1016,8 +1109,8 @@ fn begins_with_string_literal(invocation: &syn::Macro) -> bool {
 }
 
 /// Whether a directory walk should descend into an entry. The Cargo build
-/// directory and the test/bench/example trees hold generated or test-only code
-/// that does not ship, so they are pruned.
+/// directory and installed dependencies hold generated or third-party code, and
+/// the test/bench/example and fixture trees do not ship, so they are pruned.
 fn pruned_directory(entry: &walkdir::DirEntry) -> bool {
     if !entry.file_type().is_dir() {
         return false;
@@ -1064,9 +1157,13 @@ impl SourceWalk {
         }
     }
 
-    /// Scans every target's own file and source directory, widening the shared
+    /// Scans every target's own file and package directory, widening the shared
     /// `include!` alias set after each pass, until a pass adds no new alias.
     fn traverse(&mut self, targets: &[ScanTarget]) {
+        let directories: BTreeSet<PathBuf> = targets
+            .iter()
+            .map(|target| target.package_directory.clone())
+            .collect();
         loop {
             self.seen.clear();
             self.documents.clear();
@@ -1074,7 +1171,9 @@ impl SourceWalk {
             self.violations.clear();
             for target in targets {
                 self.scan_file(&target.own_file);
-                self.walk_directory(&target.source_directory);
+            }
+            for directory in &directories {
+                self.walk_directory(directory);
             }
             if !grow_aliases(&mut self.aliases, &self.bindings) {
                 break;
@@ -1089,10 +1188,10 @@ impl SourceWalk {
             .replace('\\', "/")
     }
 
-    /// Reads and scans every `.rs` file under `directory`, following literal
-    /// `include!` targets from each one. The target's own file is scanned
-    /// separately, so a target whose source sits outside its source directory is
-    /// still read.
+    /// Reads and scans every `.rs` file under a package directory, following
+    /// literal `include!` and `#[path]` targets from each one. The target's own
+    /// file is scanned separately, so a target whose source sits outside its
+    /// package directory is still read.
     fn walk_directory(&mut self, directory: &Path) {
         if !directory.is_dir() {
             return;
@@ -1175,6 +1274,23 @@ impl SourceWalk {
         ));
     }
 
+    fn missing_path_target(
+        &mut self,
+        site: &str,
+        name: &str,
+        candidates: &[String],
+        directory: &Path,
+    ) {
+        let listed = candidates
+            .iter()
+            .map(|candidate| self.relative(&directory.join(candidate)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.violations.push(format!(
+            "{site}: `mod {name}` `#[path]` target does not exist ({listed}); failing closed"
+        ));
+    }
+
     fn malformed_include(&mut self, site: &str, detail: &str) {
         self.violations.push(format!(
             "{site}: malformed `include!` argument ({detail}); failing closed"
@@ -1187,14 +1303,15 @@ impl SourceWalk {
 /// rely on.
 fn conventional_targets(root: &Path) -> Vec<ScanTarget> {
     let mut targets = BTreeSet::new();
-    let build = root.join("src-tauri/build.rs");
+    let package = root.join("src-tauri");
+    let build = package.join("build.rs");
     if build.is_file() {
-        targets.insert((build, root.join("src-tauri"), true));
+        targets.insert((build, package.clone(), true));
     }
     for source in ["src-tauri/src/lib.rs", "src-tauri/src/main.rs"] {
         let path = root.join(source);
         if path.is_file() {
-            targets.insert((path, root.join("src-tauri/src"), false));
+            targets.insert((path, package.clone(), false));
         }
     }
     targets
@@ -1762,6 +1879,87 @@ fn a_path_module_in_a_sibling_directory_is_scanned_by_the_whole_tree() {
 }
 
 #[test]
+fn a_path_module_beside_src_is_scanned() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "#[path = \"../modules/egress.rs\"]\nmod egress;\n",
+        ),
+        ("src-tauri/modules/egress.rs", "use std::net::TcpStream;\n"),
+    ]);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("src-tauri/modules/egress.rs") && line.contains("std::net::")
+        }),
+        "a `#[path]` module placed beside `src/` must be caught naming its real path; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_path_module_outside_the_package_and_repository_is_followed() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path().join("repo");
+    std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
+    let outside = directory.path().join("shared");
+    std::fs::create_dir_all(&outside).expect("shared dir");
+    std::fs::write(
+        root.join("src-tauri/src/lib.rs"),
+        "#[path = \"../../../shared/egress.rs\"]\nmod egress;\n",
+    )
+    .expect("lib.rs");
+    std::fs::write(outside.join("egress.rs"), "use std::net::TcpStream;\n")
+        .expect("outside egress");
+
+    let violations = scan_root(&root);
+    assert!(
+        violations
+            .iter()
+            .any(|line| { line.contains("shared/egress.rs") && line.contains("std::net::") }),
+        "a literal `#[path]` target outside the package and repository must be followed and scanned; got {violations:?}"
+    );
+}
+
+#[test]
+fn an_ordinary_module_file_under_the_package_is_scanned_without_resolution() {
+    let violations = scan_files(&[
+        ("src-tauri/src/lib.rs", "mod ordinary;\n"),
+        ("src-tauri/src/ordinary.rs", "use std::net::TcpStream;\n"),
+    ]);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("src-tauri/src/ordinary.rs") && line.contains("std::net::")
+        }),
+        "an ordinary `mod x;` file must be caught by the package-tree walk, not by resolving its name; got {violations:?}"
+    );
+}
+
+#[test]
+fn an_ungated_missing_path_module_fails_closed() {
+    let violations = scan_files(&[(
+        "src-tauri/src/lib.rs",
+        "#[path = \"../modules/absent.rs\"]\nmod absent;\n",
+    )]);
+    assert!(
+        violations
+            .iter()
+            .any(|line| { line.contains("absent.rs") && line.contains("failing closed") }),
+        "an ungated `#[path]` module whose target is missing must fail closed naming it; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_gated_missing_path_module_is_skipped() {
+    let violations = scan_files(&[(
+        "src-tauri/src/lib.rs",
+        "#[cfg_attr(windows, path = \"../modules/absent.rs\")]\nmod absent;\n",
+    )]);
+    assert!(
+        violations.is_empty(),
+        "a cfg-gated `#[path]` module whose targets are absent may be compiled out and must be skipped; got {violations:?}"
+    );
+}
+
+#[test]
 fn a_cfg_attr_false_default_module_is_scanned_at_the_default_path() {
     // A false cfg_attr predicate falls back to `mod egress;` beside lib.rs; the
     // old resolver followed only the listed `path` candidates and missed it.
@@ -1801,7 +1999,7 @@ fn a_build_script_sibling_source_is_scanned() {
         violations.iter().any(|line| {
             line.contains("src-tauri/build_support.rs") && line.contains("std::net::")
         }),
-        "a build script's source directory must be scanned, so a sibling module is read; got {violations:?}"
+        "a build script's package tree must be scanned, so a sibling module is read; got {violations:?}"
     );
 }
 
