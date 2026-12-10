@@ -13,14 +13,27 @@
 //!   e.g. `src-tauri/vendor/heif-rs/Cargo.toml`) is parsed structurally and its
 //!   normal tables scanned; a build-only table such as the vendored wrapper's
 //!   `ureq` is a build-time fact and is accepted.
-//! - Rust source: each crate is parsed into an AST and walked, so every file
-//!   reachable from the crate roots `src/lib.rs`, `src/main.rs` and `build.rs`
-//!   through `mod` (inline or file-backed), `#[path]` and a literal `include!`
-//!   is scanned, wherever the declaration sits. `mod`/`include!` text produced
-//!   only by macro expansion is outside a static parse and is not seen. A file
-//!   that cannot be parsed fails the gate rather than being skipped.
+//! - Rust source: each crate is parsed into an AST and walked from every
+//!   compiled target of every path package (`cargo metadata`'s `targets[].src_path`,
+//!   including test targets) plus each package's build script. Every file the
+//!   walk reaches through `mod` (inline or file-backed), `#[path]` (including a
+//!   `path` nested in `cfg_attr`), or a literal `include!` is read, parsed with
+//!   `syn` and token-scanned as Rust **regardless of its file extension**, so an
+//!   `#[path = "payload.inc"]` target is covered. Files are deduplicated by
+//!   canonical path. A reached file that cannot be read or parsed, and a literal
+//!   `include!` whose target does not exist, fail the gate rather than being
+//!   skipped. Not covered: code produced by macro expansion (a `macro_rules!`
+//!   body that emits `mod`/`include!`, or a build-script-written file), and an
+//!   `include!` whose argument is computed (`concat!`, `env!`, …) rather than a
+//!   string literal. Source the static parse cannot name is source this tripwire
+//!   cannot certify. A package's build script is scanned the same way, with one
+//!   documented exception: it may use an HTTP client its package declares under
+//!   `[build-dependencies]`, which the manifest rule already accepts as a
+//!   build-time fact. This tree declares `ureq` for the vendored codec download,
+//!   so `ureq` is accepted in a declared build script and nowhere else; every
+//!   other token, and every module a build script declares, is scanned in full.
 //! - Frontend: the TypeScript sources under `src/` are scanned for fetch,
-//!   WebSocket, XHR, beacon and EventSource shapes.
+//!   WebSocket, XHR, beacon and EventSource shapes in a separate pass.
 //!
 //! It does not read `src/index.html`, CSS `url(…)` values, or FFI calls such as
 //! `libc::socket` and `getaddrinfo` reached through a dependency. The runtime
@@ -158,25 +171,48 @@ fn own_source_path() -> String {
         .replace('\\', "/")
 }
 
-/// Routes each `(path, text)` pair to the rule its extension selects. A
-/// `Cargo.toml` is not routed here: the dependency tables are scanned by
-/// `scan_manifest`, because a manifest needs a structural parse, not a token
-/// search.
+/// Frontend token rules, routed by extension. Rust is not routed here: the walk
+/// scans each file it reaches as Rust whatever the extension, so an
+/// `#[path = "payload.inc"]` target cannot slip past an extension filter.
 fn scan_tree(files: &[(&str, &str)]) -> Vec<String> {
-    let own = own_source_path();
     let mut violations = Vec::new();
     for (path, text) in files {
-        match Path::new(path).extension().and_then(|ext| ext.to_str()) {
-            Some("rs") if *path != own => {
-                violations.extend(scan_tokens(path, text, &RUST_TOKENS));
-            }
-            Some("ts" | "tsx") => {
-                violations.extend(scan_tokens(path, text, &FRONTEND_TOKENS));
-            }
-            _ => {}
+        if matches!(
+            Path::new(path).extension().and_then(|ext| ext.to_str()),
+            Some("ts" | "tsx")
+        ) {
+            violations.extend(scan_tokens(path, text, &FRONTEND_TOKENS));
         }
     }
     violations
+}
+
+/// The Rust token rules for one file the walk reached. The tripwire reads its
+/// own tokens, so this module is excluded by the path `file!()` reports rather
+/// than by its name.
+fn scan_rust_source(path: &str, text: &str) -> Vec<String> {
+    if path == own_source_path() {
+        Vec::new()
+    } else {
+        scan_tokens(path, text, &RUST_TOKENS)
+    }
+}
+
+/// A build script's own file, scanned like any Rust source except that it may
+/// call the HTTP clients its package declares under `[build-dependencies]`. This
+/// tree declares `ureq` only, for the vendored codec download, so that one token
+/// is accepted here and nowhere else. Modules a build script declares are
+/// reached separately and scanned in full.
+fn scan_build_script_source(path: &str, text: &str) -> Vec<String> {
+    if path == own_source_path() {
+        return Vec::new();
+    }
+    let tokens: Vec<&str> = RUST_TOKENS
+        .iter()
+        .copied()
+        .filter(|token| *token != "ureq")
+        .collect();
+    scan_tokens(path, text, &tokens)
 }
 
 // ---------------------------------------------------------------------------
@@ -625,30 +661,175 @@ fn path_package_manifests(metadata_json: &str) -> Result<Vec<String>, Vec<String
     Ok(manifests.into_iter().collect())
 }
 
+/// A walk root: a compiled target's source or a package's build script. A build
+/// script is scanned like any other Rust file except that it may use an HTTP
+/// client its package declares under `[build-dependencies]` — see
+/// `scan_build_script_source`.
+#[derive(Debug)]
+struct WalkRoot {
+    path: PathBuf,
+    build_script: bool,
+}
+
+impl WalkRoot {
+    fn source(path: PathBuf) -> Self {
+        Self {
+            path,
+            build_script: false,
+        }
+    }
+
+    fn build_script(path: PathBuf) -> Self {
+        Self {
+            path,
+            build_script: true,
+        }
+    }
+}
+
+/// The compiled roots of every path package (`source` is null): each target's
+/// `src_path`, including test targets, plus the package's build script (the
+/// metadata `build` path when set, otherwise a beside-the-manifest `build.rs`).
+/// The root crate is a path package too, so this subsumes its three conventional
+/// roots and adds the vendored crate's lib, tests and build script.
+fn path_package_target_roots(metadata_json: &str) -> Result<Vec<WalkRoot>, Vec<String>> {
+    let document: serde_json::Value = match serde_json::from_str(metadata_json) {
+        Ok(document) => document,
+        Err(err) => {
+            return Err(vec![format!(
+                "{MANIFEST}: could not parse `cargo metadata` output: {err}; failing closed"
+            )]);
+        }
+    };
+    let Some(packages) = document
+        .pointer("/packages")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Err(vec![format!(
+            "{MANIFEST}: `cargo metadata` did not report packages; failing closed"
+        )]);
+    };
+
+    let mut roots = BTreeSet::new();
+    let mut saw_path_package = false;
+    for package in packages {
+        if package
+            .get("source")
+            .is_some_and(|source| !source.is_null())
+        {
+            continue;
+        }
+        saw_path_package = true;
+        let Some(manifest_path) = package
+            .get("manifest_path")
+            .and_then(serde_json::Value::as_str)
+        else {
+            return Err(vec![format!(
+                "{MANIFEST}: a path package has no manifest path; failing closed"
+            )]);
+        };
+        let Some(targets) = package.get("targets").and_then(serde_json::Value::as_array) else {
+            return Err(vec![format!(
+                "{manifest_path}: a path package has no targets; failing closed"
+            )]);
+        };
+        if targets.is_empty() {
+            return Err(vec![format!(
+                "{manifest_path}: a path package has an empty target list; failing closed"
+            )]);
+        }
+        for target in targets {
+            let Some(src_path) = target.get("src_path").and_then(serde_json::Value::as_str) else {
+                return Err(vec![format!(
+                    "{manifest_path}: a target has no source path; failing closed"
+                )]);
+            };
+            let is_build_script = target
+                .get("kind")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|kinds| {
+                    kinds
+                        .iter()
+                        .any(|kind| kind.as_str() == Some("custom-build"))
+                });
+            let root = if is_build_script {
+                WalkRoot::build_script(PathBuf::from(src_path))
+            } else {
+                WalkRoot::source(PathBuf::from(src_path))
+            };
+            roots.insert((root.path.clone(), root.build_script));
+        }
+
+        match package.get("build").and_then(serde_json::Value::as_str) {
+            Some(build) => {
+                roots.insert((PathBuf::from(build), true));
+            }
+            None => {
+                if let Some(directory) = Path::new(manifest_path).parent() {
+                    let candidate = directory.join("build.rs");
+                    if candidate.is_file() {
+                        roots.insert((candidate, true));
+                    }
+                }
+            }
+        }
+    }
+
+    if !saw_path_package {
+        return Err(vec![format!(
+            "{MANIFEST}: `cargo metadata` reported no path packages; failing closed"
+        )]);
+    }
+    if roots.is_empty() {
+        return Err(vec![format!(
+            "{MANIFEST}: `cargo metadata` reported no path package targets; failing closed"
+        )]);
+    }
+    Ok(roots
+        .into_iter()
+        .map(|(path, build_script)| WalkRoot { path, build_script })
+        .collect())
+}
+
 // ---------------------------------------------------------------------------
 // Source walk
 // ---------------------------------------------------------------------------
 
-/// The literal in a `#[path = "…"]` attribute. `syn` hands the attribute back
-/// as a structured name/value pair, so neither quote style nor spacing can hide
-/// it.
+/// The literal in a `#[path = "…"]` attribute, including one supplied through
+/// `cfg_attr` (`#[cfg_attr(unix, path = "x.rs")]`). `syn` hands the attribute
+/// back as a structured meta tree, so neither quote style nor spacing can hide
+/// it, and a nested `cfg_attr` is descended rather than left unread.
 fn path_attribute(attributes: &[syn::Attribute]) -> Option<String> {
-    attributes.iter().find_map(|attribute| {
-        if !attribute.path().is_ident("path") {
-            return None;
+    attributes
+        .iter()
+        .find_map(|attribute| meta_path_value(&attribute.meta))
+}
+
+/// The `path = "…"` value inside one `syn::Meta`, descending `cfg_attr` lists
+/// recursively. `cfg_attr(predicate, …)` puts its predicate first and its
+/// conditional attributes after it, so the predicate is skipped.
+fn meta_path_value(meta: &syn::Meta) -> Option<String> {
+    match meta {
+        syn::Meta::NameValue(named) if named.path.is_ident("path") => {
+            let syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(literal),
+                ..
+            }) = &named.value
+            else {
+                return None;
+            };
+            Some(literal.value())
         }
-        let syn::Meta::NameValue(named) = &attribute.meta else {
-            return None;
-        };
-        let syn::Expr::Lit(syn::ExprLit {
-            lit: syn::Lit::Str(literal),
-            ..
-        }) = &named.value
-        else {
-            return None;
-        };
-        Some(literal.value())
-    })
+        syn::Meta::List(list) if list.path.is_ident("cfg_attr") => {
+            let nested = list
+                .parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                )
+                .ok()?;
+            nested.iter().skip(1).find_map(meta_path_value)
+        }
+        _ => None,
+    }
 }
 
 /// The directory rustc searches for the child modules of the module loaded from
@@ -712,6 +893,8 @@ impl<'ast> Visit<'ast> for ModuleCollector<'_> {
                 let candidate = self.file_directory.join(literal.value());
                 if candidate.is_file() {
                     self.walk.visit_file(&candidate);
+                } else {
+                    self.walk.missing_include(&candidate);
                 }
             }
         }
@@ -719,37 +902,76 @@ impl<'ast> Visit<'ast> for ModuleCollector<'_> {
     }
 }
 
-/// Every Rust source reachable from the crate roots, parsed rather than
-/// pattern-matched. A file that cannot be read or parsed is recorded as a
-/// failure: source we cannot prove clean is source we cannot certify.
-#[derive(Default)]
+/// Every Rust source reachable from the walk's roots, parsed rather than
+/// pattern-matched and token-scanned as Rust whatever its extension. A file that
+/// cannot be resolved, read or parsed is recorded as a violation: source we
+/// cannot prove clean is source we cannot certify.
 struct SourceWalk {
-    seen: BTreeMap<PathBuf, String>,
-    failures: Vec<(PathBuf, String)>,
+    root: PathBuf,
+    seen: BTreeSet<PathBuf>,
+    documents: BTreeMap<PathBuf, String>,
+    build_scripts: BTreeSet<PathBuf>,
+    violations: Vec<String>,
 }
 
 impl SourceWalk {
+    fn new(root: &Path, roots: &[WalkRoot]) -> Self {
+        let build_scripts = roots
+            .iter()
+            .filter(|root| root.build_script)
+            .filter_map(|root| root.path.canonicalize().ok())
+            .collect();
+        Self {
+            root: root.to_path_buf(),
+            seen: BTreeSet::new(),
+            documents: BTreeMap::new(),
+            build_scripts,
+            violations: Vec::new(),
+        }
+    }
+
+    fn relative(&self, path: &Path) -> String {
+        path.strip_prefix(&self.root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/")
+    }
+
     fn visit_file(&mut self, file: &Path) {
         let Ok(canonical) = file.canonicalize() else {
+            self.violations.push(format!(
+                "{}: could not be resolved; failing closed",
+                self.relative(file)
+            ));
             return;
         };
-        if self.seen.contains_key(&canonical) {
+        if !self.seen.insert(canonical.clone()) {
             return;
         }
+        let relative = self.relative(&canonical);
         let text = match std::fs::read_to_string(&canonical) {
             Ok(text) => text,
             Err(err) => {
-                self.failures
-                    .push((canonical, format!("could not be read ({err})")));
+                self.violations.push(format!(
+                    "{relative}: could not be read ({err}); failing closed"
+                ));
                 return;
             }
         };
-        self.seen.insert(canonical.clone(), text.clone());
+        self.violations
+            .extend(if self.build_scripts.contains(&canonical) {
+                scan_build_script_source(&relative, &text)
+            } else {
+                scan_rust_source(&relative, &text)
+            });
+        self.documents.insert(canonical.clone(), text.clone());
+
         let parsed = match syn::parse_file(&text) {
             Ok(parsed) => parsed,
             Err(err) => {
-                self.failures
-                    .push((canonical, format!("could not be parsed as Rust ({err})")));
+                self.violations.push(format!(
+                    "{relative}: could not be parsed as Rust ({err}); failing closed"
+                ));
                 return;
             }
         };
@@ -764,55 +986,74 @@ impl SourceWalk {
         };
         collector.visit_file(&parsed);
     }
+
+    fn missing_include(&mut self, target: &Path) {
+        self.violations.push(format!(
+            "{}: literal `include!` target does not exist; failing closed",
+            self.relative(target)
+        ));
+    }
+}
+
+/// The conventional crate roots under `src-tauri`. Used by the synthetic-walk
+/// tests and as the fallback the committed-tree test does not rely on.
+fn conventional_roots(root: &Path) -> Vec<WalkRoot> {
+    [
+        ("src-tauri/build.rs", true),
+        ("src-tauri/src/main.rs", false),
+        ("src-tauri/src/lib.rs", false),
+    ]
+    .into_iter()
+    .map(|(entry, build_script)| (root.join(entry), build_script))
+    .filter(|(path, _)| path.is_file())
+    .map(|(path, build_script)| WalkRoot { path, build_script })
+    .collect()
 }
 
 /// Every Rust source reachable from the crate roots, keyed by repo-relative path,
 /// plus a violation for each file the walk could not prove clean.
 fn rust_sources(root: &Path) -> (Vec<(String, String)>, Vec<String>) {
+    rust_sources_from_roots(root, &conventional_roots(root))
+}
+
+/// Walks every `root` (a compiled target's source or a build script) and returns
+/// the reached documents keyed by repo-relative path, plus the walk's own
+/// violations.
+fn rust_sources_from_roots(
+    root: &Path,
+    roots: &[WalkRoot],
+) -> (Vec<(String, String)>, Vec<String>) {
     let Ok(root) = root.canonicalize() else {
         return (Vec::new(), Vec::new());
     };
-    let mut walk = SourceWalk::default();
-    for entry in [
-        "src-tauri/build.rs",
-        "src-tauri/src/main.rs",
-        "src-tauri/src/lib.rs",
-    ] {
-        let path = root.join(entry);
-        if path.is_file() {
-            walk.visit_file(&path);
+    let mut walk = SourceWalk::new(&root, roots);
+    for root in roots {
+        if root.path.is_file() {
+            walk.visit_file(&root.path);
         }
     }
 
-    let relative = |path: &Path| {
-        path.strip_prefix(&root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/")
-    };
-    let failures = walk
-        .failures
-        .into_iter()
-        .map(|(path, reason)| format!("{}: {reason}; failing closed", relative(&path)))
-        .collect();
+    let violations = walk.violations;
     let files = walk
-        .seen
+        .documents
         .into_iter()
-        .map(|(path, text)| (relative(&path), text))
+        .map(|(path, text)| {
+            let relative = path
+                .strip_prefix(&root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            (relative, text)
+        })
         .collect();
-    (files, failures)
+    (files, violations)
 }
 
-/// Walks `root` and scans every file the walk reaches, folding in the walk's own
-/// fail-closed violations.
+/// Walks `root` and returns every violation the walk produced. The walk itself
+/// token-scans each reached file as Rust, so no extension filter stands between
+/// a reached file and the rules.
 fn scan_root(root: &Path) -> Vec<String> {
-    let (documents, mut violations) = rust_sources(root);
-    let pairs: Vec<(&str, &str)> = documents
-        .iter()
-        .map(|(path, text)| (path.as_str(), text.as_str()))
-        .collect();
-    violations.extend(scan_tree(&pairs));
-    violations
+    rust_sources(root).1
 }
 
 /// Every file under `relative_root` with one of `extensions`, sorted so the
@@ -872,6 +1113,18 @@ fn the_committed_tree_scans_clean() {
     match cargo_metadata_locked() {
         Ok(metadata) => {
             violations.extend(scan_dependency_graph(MANIFEST, &metadata));
+            match path_package_target_roots(&metadata) {
+                Ok(roots) => {
+                    let (reached, more) = rust_sources_from_roots(&root, &roots);
+                    violations.extend(more);
+                    println!(
+                        "compiled target roots: {}, sources reached: {}",
+                        roots.len(),
+                        reached.len()
+                    );
+                }
+                Err(more) => violations.extend(more),
+            }
             match path_package_manifests(&metadata) {
                 Ok(manifests) => {
                     for path in manifests.iter().filter(|path| *path != MANIFEST) {
@@ -905,7 +1158,7 @@ fn the_committed_tree_scans_clean() {
 
 #[test]
 fn a_rust_network_primitive_is_rejected() {
-    let violations = scan_tree(&[("src-tauri/src/egress.rs", "use std::net::TcpStream;\n")]);
+    let violations = scan_rust_source("src-tauri/src/egress.rs", "use std::net::TcpStream;\n");
     assert!(
         violations.iter().any(|line| line.contains("std::net::")),
         "a Rust source with `use std::net::TcpStream;` must be rejected by name; got {violations:?}"
@@ -1197,10 +1450,10 @@ fn the_source_walk_reaches_build_scripts_and_path_modules() {
 
 #[test]
 fn only_this_module_file_is_exempt_not_every_file_of_that_name() {
-    let violations = scan_tree(&[(
+    let violations = scan_rust_source(
         "src-tauri/src/other/network_posture.rs",
         "use std::net::TcpStream;\n",
-    )]);
+    );
     assert!(
         !violations.is_empty(),
         "a same-named file outside this module must still be scanned; no file is exempt by name alone"
@@ -1672,4 +1925,207 @@ fn an_unparsable_rust_source_fails_closed() {
             .any(|line| line.contains("src-tauri/src/lib.rs") && line.contains("failing closed")),
         "a source that cannot be parsed must fail closed naming the path; got {violations:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Regression: reachability and conditional-attribute bypasses
+// (verifier holes, retry 5, 2026-12-10)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_path_target_with_a_non_rust_extension_is_scanned() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
+    std::fs::write(
+        root.join("src-tauri/src/lib.rs"),
+        "#[path = \"net_payload.inc\"]\nmod payload;\n",
+    )
+    .expect("lib.rs");
+    std::fs::write(
+        root.join("src-tauri/src/net_payload.inc"),
+        "use std::net::TcpStream;\n",
+    )
+    .expect("net_payload.inc");
+
+    let violations = scan_root(root);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("src-tauri/src/net_payload.inc") && line.contains("std::net::")
+        }),
+        "an `#[path]` target named `.inc` must be scanned by path, not skipped by extension; got {violations:?}"
+    );
+}
+
+#[test]
+fn an_include_target_with_a_non_rust_extension_is_scanned() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
+    std::fs::write(
+        root.join("src-tauri/src/lib.rs"),
+        "include!(\"net_include.inc\");\n",
+    )
+    .expect("lib.rs");
+    std::fs::write(
+        root.join("src-tauri/src/net_include.inc"),
+        "use std::net::TcpStream;\n",
+    )
+    .expect("net_include.inc");
+
+    let violations = scan_root(root);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("src-tauri/src/net_include.inc") && line.contains("std::net::")
+        }),
+        "an `include!` target named `.inc` must be scanned by path, not skipped by extension; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_cfg_attr_path_module_is_scanned() {
+    for (shape, declaration, target) in [
+        (
+            "direct",
+            "#[cfg_attr(unix, path = \"hidden_egress.rs\")]\nmod device_io;\n",
+            "hidden_egress.rs",
+        ),
+        (
+            "nested",
+            "#[cfg_attr(all(unix, not(windows)), cfg_attr(unix, path = \"hidden_nested.rs\"))]\nmod device_io;\n",
+            "hidden_nested.rs",
+        ),
+    ] {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path();
+        std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
+        std::fs::write(root.join("src-tauri/src/lib.rs"), declaration).expect("lib.rs");
+        std::fs::write(
+            root.join("src-tauri/src/device_io.rs"),
+            "pub fn device() {}\n",
+        )
+        .expect("benign decoy");
+        std::fs::write(
+            root.join("src-tauri/src").join(target),
+            "use std::net::TcpStream;\n",
+        )
+        .expect("hidden egress");
+
+        let violations = scan_root(root);
+        let expected = format!("src-tauri/src/{target}");
+        assert!(
+            violations
+                .iter()
+                .any(|line| line.contains(&expected) && line.contains("std::net::")),
+            "a `path` supplied through a {shape} `cfg_attr` must be scanned at {expected}; got {violations:?}"
+        );
+    }
+}
+
+#[test]
+fn a_missing_literal_include_target_fails_closed() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
+    std::fs::write(
+        root.join("src-tauri/src/lib.rs"),
+        "include!(\"missing_payload.rs\");\n",
+    )
+    .expect("lib.rs");
+
+    let violations = scan_root(root);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("src-tauri/src/missing_payload.rs")
+                && line.contains("does not exist")
+                && line.contains("failing closed")
+        }),
+        "a literal `include!` of a missing file must fail closed naming the target; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_network_primitive_in_a_vendored_target_is_scanned() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("src-tauri/src")).expect("root src dir");
+    std::fs::create_dir_all(root.join("src-tauri/vendor/foo/src")).expect("vendor src dir");
+    std::fs::write(root.join("src-tauri/src/lib.rs"), "pub fn run() {}\n").expect("root lib");
+    std::fs::write(
+        root.join("src-tauri/vendor/foo/src/lib.rs"),
+        "use std::net::TcpStream;\n",
+    )
+    .expect("vendor lib");
+    std::fs::write(root.join("src-tauri/vendor/foo/build.rs"), "fn main() {}\n")
+        .expect("vendor build");
+
+    let metadata = format!(
+        r#"{{
+            "packages": [
+                {{
+                    "id": "root",
+                    "name": "heic-image-converter",
+                    "source": null,
+                    "manifest_path": "{root}/src-tauri/Cargo.toml",
+                    "build": null,
+                    "targets": [
+                        {{ "src_path": "{root}/src-tauri/src/lib.rs" }}
+                    ]
+                }},
+                {{
+                    "id": "foo",
+                    "name": "foo",
+                    "source": null,
+                    "manifest_path": "{root}/src-tauri/vendor/foo/Cargo.toml",
+                    "build": null,
+                    "targets": [
+                        {{ "src_path": "{root}/src-tauri/vendor/foo/src/lib.rs" }}
+                    ]
+                }}
+            ],
+            "resolve": {{ "root": "root", "nodes": [] }}
+        }}"#,
+        root = root.display()
+    );
+
+    let roots = path_package_target_roots(&metadata)
+        .unwrap_or_else(|violations| panic!("target roots failed: {violations:?}"));
+    assert!(
+        roots
+            .iter()
+            .any(|root| root.path.ends_with("vendor/foo/src/lib.rs")),
+        "the vendored crate's lib target must be a root; got {roots:?}"
+    );
+    assert!(
+        roots
+            .iter()
+            .any(|root| root.path.ends_with("vendor/foo/build.rs") && root.build_script),
+        "a path package's beside-the-manifest `build.rs` must be a build-script root; got {roots:?}"
+    );
+
+    let (_, violations) = rust_sources_from_roots(root, &roots);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("src-tauri/vendor/foo/src/lib.rs") && line.contains("std::net::")
+        }),
+        "a network primitive in a vendored target source must fail naming its path; got {violations:?}"
+    );
+}
+
+#[test]
+fn the_committed_tree_walks_every_path_package_target() {
+    let metadata = cargo_metadata_locked()
+        .unwrap_or_else(|violations| panic!("cargo metadata --locked failed: {violations:?}"));
+    let roots = path_package_target_roots(&metadata)
+        .unwrap_or_else(|violations| panic!("target roots failed: {violations:?}"));
+    for expected in [
+        "src-tauri/src/lib.rs",
+        "src-tauri/vendor/heif-rs/src/lib.rs",
+        "src-tauri/vendor/heif-rs/build.rs",
+    ] {
+        assert!(
+            roots.iter().any(|root| root.path.ends_with(expected)),
+            "the walk roots must include {expected}; got {roots:?}"
+        );
+    }
 }
