@@ -53,8 +53,12 @@
 //!   A literal `#[path = "…"]` on a file-backed `mod` is followed too, relative
 //!   to the declaring file's directory, whatever the target's extension and
 //!   including a `path` nested in `cfg_attr`. Every cfg-selected candidate that
-//!   exists is read; a missing literal `#[path]` target fails closed only when
-//!   the declaration is not gated by `#[cfg]`/`#[cfg_attr]`. A plain `mod name;`
+//!   exists is read. A direct, unconditional `#[path]` replaces the default
+//!   location; when a candidate came through `cfg_attr`, the default location is
+//!   also resolved, because a false predicate leaves rustc compiling it — and a
+//!   missing default fails closed unless the declaration itself carries
+//!   `#[cfg(…)]`. A missing literal `#[path]` target fails closed only when the
+//!   declaration is not gated by `#[cfg]`/`#[cfg_attr]`. A plain `mod name;`
 //!   declared in a file reached by `include!` or by a file `#[path]` target is
 //!   resolved beside that file (`name.rs`, then `name/mod.rs`) and recursed, with
 //!   a missing ungated module failing closed; a plain-module file reached that
@@ -958,25 +962,39 @@ fn collect_use_bindings(tree: &syn::UseTree, bindings: &mut Vec<(String, String)
 }
 
 /// Every literal in a `#[path = "…"]` attribute, including one supplied through
-/// `cfg_attr` (`#[cfg_attr(unix, path = "x.rs")]`), returned as a list rather
-/// than a single value. `syn` hands the attribute back as a structured meta
-/// tree, so neither quote style nor spacing can hide it, and a nested
-/// `cfg_attr` is descended rather than left unread. All alternatives are
-/// returned because a set of cfg-selected paths has no single correct answer
-/// without evaluating the configuration; every target that exists is followed,
-/// which is the safe over-approximation for a tripwire.
-fn path_attribute_candidates(attributes: &[syn::Attribute]) -> Vec<String> {
-    let mut candidates = Vec::new();
+/// `cfg_attr` (`#[cfg_attr(unix, path = "x.rs")]`). `syn` hands the attribute
+/// back as a structured meta tree, so neither quote style nor spacing can hide
+/// it, and a nested `cfg_attr` is descended rather than left unread. All
+/// cfg-selected alternatives are returned because the configuration is not
+/// evaluated; every target that exists is followed, which is the safe
+/// over-approximation. `conditional` records whether any candidate came through
+/// `cfg_attr`, because a false predicate then leaves the default module location
+/// in force.
+struct PathAttributeCandidates {
+    values: Vec<String>,
+    conditional: bool,
+}
+
+fn path_attribute_candidates(attributes: &[syn::Attribute]) -> PathAttributeCandidates {
+    let mut candidates = PathAttributeCandidates {
+        values: Vec::new(),
+        conditional: false,
+    };
     for attribute in attributes {
-        collect_meta_path_values(&attribute.meta, &mut candidates);
+        collect_meta_path_values(&attribute.meta, &mut candidates, false);
     }
     candidates
 }
 
 /// Collects every `path = "…"` value inside one `syn::Meta`, descending
 /// `cfg_attr` lists recursively. `cfg_attr(predicate, …)` puts its predicate
-/// first and its conditional attributes after it, so the predicate is skipped.
-fn collect_meta_path_values(meta: &syn::Meta, candidates: &mut Vec<String>) {
+/// first and its conditional attributes after it, so the predicate is skipped;
+/// anything reached through it is marked conditional.
+fn collect_meta_path_values(
+    meta: &syn::Meta,
+    candidates: &mut PathAttributeCandidates,
+    conditional: bool,
+) {
     match meta {
         syn::Meta::NameValue(named) if named.path.is_ident("path") => {
             if let syn::Expr::Lit(syn::ExprLit {
@@ -984,7 +1002,10 @@ fn collect_meta_path_values(meta: &syn::Meta, candidates: &mut Vec<String>) {
                 ..
             }) = &named.value
             {
-                candidates.push(literal.value());
+                candidates.values.push(literal.value());
+                if conditional {
+                    candidates.conditional = true;
+                }
             }
         }
         syn::Meta::List(list) if list.path.is_ident("cfg_attr") => {
@@ -994,7 +1015,7 @@ fn collect_meta_path_values(meta: &syn::Meta, candidates: &mut Vec<String>) {
                 return;
             };
             for meta in nested.iter().skip(1) {
-                collect_meta_path_values(meta, candidates);
+                collect_meta_path_values(meta, candidates, true);
             }
         }
         _ => {}
@@ -1008,6 +1029,15 @@ fn is_cfg_gated(attributes: &[syn::Attribute]) -> bool {
     attributes
         .iter()
         .any(|attribute| attribute.path().is_ident("cfg") || attribute.path().is_ident("cfg_attr"))
+}
+
+/// Whether the declaration itself is conditionally compiled out. A `cfg_attr`
+/// that only supplies a `path` does not compile the module out, so it does not
+/// excuse a missing default location.
+fn has_cfg_attribute(attributes: &[syn::Attribute]) -> bool {
+    attributes
+        .iter()
+        .any(|attribute| attribute.path().is_ident("cfg"))
 }
 
 /// How a file was reached, because rustc resolves its child modules differently
@@ -1077,44 +1107,49 @@ struct IncludeCollector<'a> {
 impl<'ast> Visit<'ast> for IncludeCollector<'_> {
     fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
         let candidates = path_attribute_candidates(&item.attrs);
+        let name = item.ident.unraw().to_string();
         if item.content.is_some() {
             // `#[path]` on an inline module retargets its child modules to that
             // directory; rustc resolves children there, so scan the whole tree.
-            for candidate in &candidates {
+            // A conditional `#[path]` also leaves the default child directory in
+            // force when its predicate is false.
+            for candidate in &candidates.values {
                 let path = self.file_directory.join(candidate);
                 if path.is_dir() || path.is_file() {
                     self.walk.walk_path_directory(&path);
                 }
             }
-        } else if !candidates.is_empty() {
-            let name = item.ident.unraw().to_string();
+            if candidates.conditional {
+                if let Some(directory) = self.plain_mod_directory.clone() {
+                    let default = directory.join(&name);
+                    if default.is_dir() {
+                        self.walk.walk_path_directory(&default);
+                    }
+                }
+            }
+        } else {
             let mut followed = false;
-            for candidate in &candidates {
+            for candidate in &candidates.values {
                 let path = self.file_directory.join(candidate);
                 if path.is_file() {
                     self.walk.scan_file(&path, Reach::PathFile);
                     followed = true;
                 }
             }
-            if !followed && !is_cfg_gated(&item.attrs) {
-                self.walk
-                    .missing_path_target(&self.file, &name, &candidates, &self.file_directory);
-            }
-        } else if let Some(directory) = self.plain_mod_directory.clone() {
-            let name = item.ident.unraw().to_string();
-            let candidates = [
-                directory.join(format!("{name}.rs")),
-                directory.join(&name).join("mod.rs"),
-            ];
-            let mut followed = false;
-            for candidate in &candidates {
-                if candidate.is_file() {
-                    self.walk.scan_file(candidate, Reach::Child);
-                    followed = true;
+            if candidates.values.is_empty() {
+                self.resolve_plain_mod(&name, &item.attrs, is_cfg_gated);
+            } else {
+                if !followed && !is_cfg_gated(&item.attrs) {
+                    self.walk.missing_path_target(
+                        &self.file,
+                        &name,
+                        &candidates.values,
+                        &self.file_directory,
+                    );
                 }
-            }
-            if !followed && !is_cfg_gated(&item.attrs) {
-                self.walk.missing_module(&self.file, &name, &candidates);
+                if candidates.conditional {
+                    self.resolve_plain_mod(&name, &item.attrs, has_cfg_attribute);
+                }
             }
         }
         syn::visit::visit_item_mod(self, item);
@@ -1137,6 +1172,36 @@ impl<'ast> Visit<'ast> for IncludeCollector<'_> {
 }
 
 impl IncludeCollector<'_> {
+    /// Resolves a plain `mod name;` declaration (or the default left in force by
+    /// a conditional `#[path]`) beside this file or in its ordinary module
+    /// directory, according to the current reach. Scanned children use the plain
+    /// module rule for their own children. A missing module fails closed unless
+    /// `gated` says the declaration may have been compiled out.
+    fn resolve_plain_mod(
+        &mut self,
+        name: &str,
+        attributes: &[syn::Attribute],
+        gated: fn(&[syn::Attribute]) -> bool,
+    ) {
+        let Some(directory) = self.plain_mod_directory.clone() else {
+            return;
+        };
+        let candidates = [
+            directory.join(format!("{name}.rs")),
+            directory.join(name).join("mod.rs"),
+        ];
+        let mut followed = false;
+        for candidate in &candidates {
+            if candidate.is_file() {
+                self.walk.scan_file(candidate, Reach::Child);
+                followed = true;
+            }
+        }
+        if !followed && !gated(attributes) {
+            self.walk.missing_module(&self.file, name, &candidates);
+        }
+    }
+
     /// Resolves one `include!` invocation's literal target. The argument is
     /// parsed as a comma-separated literal list rather than a single literal, so
     /// an optional trailing comma — `include!("x",)`, and the bracket and brace
@@ -2294,6 +2359,90 @@ fn a_cfg_attr_false_default_module_is_scanned_at_the_default_path() {
             .iter()
             .any(|line| line.contains("src-tauri/src/egress.rs") && line.contains("std::net::")),
         "the default `egress.rs` must be scanned even when a cfg_attr lists an absent decoy; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_conditional_path_in_an_included_file_falls_back_to_the_default_module() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "include!(\"../../probe-data/holder.rs\");\n",
+        ),
+        (
+            "probe-data/holder.rs",
+            "#[cfg_attr(windows, path = \"decoy.rs\")]\nmod egress;\n",
+        ),
+        ("probe-data/decoy.rs", "pub fn benign() {}\n"),
+        ("probe-data/egress.rs", "use std::net::TcpStream;\n"),
+    ]);
+    assert!(
+        violations
+            .iter()
+            .any(|line| { line.contains("probe-data/egress.rs") && line.contains("std::net::") }),
+        "a false `cfg_attr` predicate leaves the default module in force; the default `probe-data/egress.rs` must be caught; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_conditional_path_in_a_path_reached_file_falls_back_to_the_default_module() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "#[path = \"../../probe-data/holder.rs\"]\nmod holder;\n",
+        ),
+        (
+            "probe-data/holder.rs",
+            "#[cfg_attr(windows, path = \"decoy.rs\")]\nmod egress;\n",
+        ),
+        ("probe-data/decoy.rs", "pub fn benign() {}\n"),
+        ("probe-data/egress.rs", "use std::net::TcpStream;\n"),
+    ]);
+    assert!(
+        violations
+            .iter()
+            .any(|line| { line.contains("probe-data/egress.rs") && line.contains("std::net::") }),
+        "a `#[path]` file whose child `#[path]` is conditional must also scan the default module beside it; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_missing_conditional_path_default_fails_closed() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "include!(\"../../probe-data/holder.rs\");\n",
+        ),
+        (
+            "probe-data/holder.rs",
+            "#[cfg_attr(windows, path = \"decoy.rs\")]\nmod egress;\n",
+        ),
+        ("probe-data/decoy.rs", "pub fn benign() {}\n"),
+    ]);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("probe-data/egress.rs") && line.contains("failing closed")
+        }),
+        "a conditional `#[path]` whose default is missing and ungated must fail closed naming it; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_missing_conditional_path_default_in_a_gated_module_is_skipped() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "include!(\"../../probe-data/holder.rs\");\n",
+        ),
+        (
+            "probe-data/holder.rs",
+            "#[cfg(windows)]\n#[cfg_attr(windows, path = \"decoy.rs\")]\nmod egress;\n",
+        ),
+        ("probe-data/decoy.rs", "pub fn benign() {}\n"),
+    ]);
+    assert!(
+        violations.is_empty(),
+        "a cfg-gated module with a missing conditional-path default may be compiled out and must be skipped; got {violations:?}"
     );
 }
 
