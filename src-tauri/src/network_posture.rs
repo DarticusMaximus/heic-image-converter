@@ -1190,7 +1190,13 @@ impl<'ast> Visit<'ast> for IncludeCollector<'_> {
                 }
             }
         }
-        syn::visit::visit_item_mod(self, item);
+        // Inline content was traversed above with the advanced module
+        // directory; descending again here would resolve every child a second
+        // time from the restored directory. File-backed mods have no content,
+        // so the default visit only covers their attributes.
+        if item.content.is_none() {
+            syn::visit::visit_item_mod(self, item);
+        }
     }
 
     fn visit_macro(&mut self, invocation: &'ast syn::Macro) {
@@ -2553,6 +2559,116 @@ fn a_direct_path_on_an_inline_module_is_relative_to_the_inline_directory() {
             .iter()
             .any(|line| line.contains("data/outer/sub/c.rs") && line.contains("std::net::")),
         "a direct `#[path]` on an inline module must resolve under the inline directory (`data/outer/sub`); got {violations:?}"
+    );
+}
+
+#[test]
+fn a_benign_direct_inline_path_tree_is_clean() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "include!(\"../../data/holder.rs\");\n",
+        ),
+        (
+            "data/holder.rs",
+            "mod outer { #[path = \"egress.rs\"] mod deep; }\n",
+        ),
+        ("data/outer/egress.rs", "pub fn benign() {}\n"),
+    ]);
+    assert!(
+        violations.is_empty(),
+        "a benign inline `#[path]` tree must produce no violations (no re-traversal from the restored directory); got {violations:?}"
+    );
+}
+
+#[test]
+fn a_benign_conditional_inline_path_tree_is_clean() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "include!(\"../../data/holder.rs\");\n",
+        ),
+        (
+            "data/holder.rs",
+            "mod outer { #[cfg_attr(windows, path = \"decoy.rs\")] mod egress; }\n",
+        ),
+        ("data/outer/decoy.rs", "pub fn benign() {}\n"),
+        ("data/outer/egress.rs", "pub fn benign() {}\n"),
+    ]);
+    assert!(
+        violations.is_empty(),
+        "a benign conditional inline `#[path]` tree must produce no violations; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_benign_nested_inline_tree_is_clean() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "include!(\"../../data/holder.rs\");\n",
+        ),
+        ("data/holder.rs", "mod a { mod b { mod c; } }\n"),
+        ("data/a/b/c.rs", "pub fn benign() {}\n"),
+    ]);
+    assert!(
+        violations.is_empty(),
+        "a benign nested-inline tree must produce no violations; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_malicious_direct_inline_path_reports_one_violation() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "include!(\"../../data/holder.rs\");\n",
+        ),
+        (
+            "data/holder.rs",
+            "mod outer { #[path = \"egress.rs\"] mod deep; }\n",
+        ),
+        (
+            "data/outer/egress.rs",
+            "pub fn egress() { let _ = UdpSocket; }\n",
+        ),
+    ]);
+    assert_eq!(
+        violations.len(),
+        1,
+        "the malicious inline `#[path]` tree must report exactly one violation; got {violations:?}"
+    );
+    assert!(
+        violations[0].contains("data/outer/egress.rs"),
+        "the single violation must name the compiled path; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_malicious_conditional_inline_path_reports_one_violation() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "include!(\"../../data/holder.rs\");\n",
+        ),
+        (
+            "data/holder.rs",
+            "mod outer { #[cfg_attr(windows, path = \"decoy.rs\")] mod egress; }\n",
+        ),
+        ("data/outer/decoy.rs", "pub fn benign() {}\n"),
+        (
+            "data/outer/egress.rs",
+            "pub fn egress() { let _ = UdpSocket; }\n",
+        ),
+    ]);
+    assert_eq!(
+        violations.len(),
+        1,
+        "the malicious conditional inline tree must report exactly one violation; got {violations:?}"
+    );
+    assert!(
+        violations[0].contains("data/outer/egress.rs"),
+        "the single violation must name the compiled path; got {violations:?}"
     );
 }
 
