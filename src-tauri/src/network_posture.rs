@@ -22,7 +22,13 @@
 //!   `#[path = "payload.inc"]` target is covered. `include!` is recognised by
 //!   the last segment of its path, so `std::include!` and `::std::include!` are
 //!   followed too, and a `use ...::include as alias;` binding marks `alias!` the
-//!   same way (aliases are followed to a fixpoint). Files are deduplicated by
+//!   same way. Alias resolution is global across the walk: every `use`/`pub use`
+//!   binding reached in any file contributes to one shared set, resolved to a
+//!   fixpoint, so a re-export in one file marks the alias at a call site in
+//!   another (including a name imported through a glob re-export). It is
+//!   deliberately over-approximating and does not resolve module paths; the
+//!   worst case is a user macro named like an alias whose literal argument is
+//!   read and fails closed. Files are deduplicated by
 //!   canonical path. A reached file that cannot be read or parsed, and a literal
 //!   `include!` whose target does not exist, fail the gate rather than being
 //!   skipped. Not covered: code produced by macro expansion (a `macro_rules!`
@@ -863,14 +869,38 @@ fn module_directory(file: &Path) -> PathBuf {
     }
 }
 
-/// Every name by which the built-in `include!` macro is callable in one file: the
-/// macro's own name plus every local alias a `use` declaration binds to it.
-/// Aliases are resolved to a fixpoint, so `use std::include as inc; use inc as
-/// inc2;` marks both, and the whole file (including inline modules) contributes
-/// because over-approximating is safe: an alias that is not the built-in macro
-/// only makes the walk read its literal target and fail closed.
-fn include_macro_aliases(file: &syn::File) -> BTreeSet<String> {
-    let mut bindings: Vec<(String, String)> = Vec::new();
+/// Adds every `(leaf, bound)` binding in `bindings` to `aliases` when its source
+/// leaf is already known, to a fixpoint. Returns whether the set grew. The
+/// resolution is deliberately global and over-approximating: it never tries to
+/// resolve module paths, so `use crate::a::inc;` contributes the leaf `inc`
+/// wherever some file binds `inc`. The worst case is a user macro named like an
+/// alias, whose literal argument is read and fails closed if it names a file
+/// that does not exist; that is a safer error than missing an `include!`.
+fn grow_aliases(aliases: &mut BTreeSet<String>, bindings: &[(String, String)]) -> bool {
+    let mut grew = false;
+    loop {
+        let mut changed = false;
+        for (leaf, bound) in bindings {
+            if aliases.contains(leaf) && !aliases.contains(bound) {
+                aliases.insert(bound.clone());
+                changed = true;
+                grew = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    grew
+}
+
+/// Every `use`/`pub use`/`pub(restricted) use` binding a single parsed file
+/// declares, including those inside inline modules, glob re-exports aside. The
+/// bindings are merged into the walk's one shared alias set, so an alias
+/// declared in one file is visible at a call site in another; the walk repeats
+/// until the set is stable, which also covers a binding whose source alias is
+/// declared in a file reached only on a later pass.
+fn collect_file_use_bindings(file: &syn::File, bindings: &mut Vec<(String, String)>) {
     struct UseCollector<'a> {
         bindings: &'a mut Vec<(String, String)>,
     }
@@ -879,25 +909,7 @@ fn include_macro_aliases(file: &syn::File) -> BTreeSet<String> {
             collect_use_bindings(&item.tree, self.bindings);
         }
     }
-    UseCollector {
-        bindings: &mut bindings,
-    }
-    .visit_file(file);
-
-    let mut aliases: BTreeSet<String> = BTreeSet::from(["include".to_owned()]);
-    loop {
-        let mut changed = false;
-        for (leaf, bound) in &bindings {
-            if aliases.contains(leaf) && !aliases.contains(bound) {
-                aliases.insert(bound.clone());
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    aliases
+    UseCollector { bindings }.visit_file(file);
 }
 
 /// The `(leaf, bound)` pairs a single `use` tree contributes: `use std::include;`
@@ -990,11 +1002,20 @@ impl<'ast> Visit<'ast> for ModuleCollector<'_> {
 /// pattern-matched and token-scanned as Rust whatever its extension. A file that
 /// cannot be resolved, read or parsed is recorded as a violation: source we
 /// cannot prove clean is source we cannot certify.
+///
+/// `include!` aliases are resolved across the whole walk rather than per file.
+/// Each pass collects every `use` binding from every reached file and merges it
+/// into one shared set; a binding whose source leaf is `include` or any name
+/// already in the set seeds its bound name. The walk repeats until the set stops
+/// growing, so a re-export in one file is visible at a call site in another no
+/// matter which file the walk reaches first.
 struct SourceWalk {
     root: PathBuf,
     seen: BTreeSet<PathBuf>,
     documents: BTreeMap<PathBuf, String>,
     build_scripts: BTreeSet<PathBuf>,
+    aliases: BTreeSet<String>,
+    bindings: Vec<(String, String)>,
     violations: Vec<String>,
 }
 
@@ -1010,7 +1031,26 @@ impl SourceWalk {
             seen: BTreeSet::new(),
             documents: BTreeMap::new(),
             build_scripts,
+            aliases: BTreeSet::from(["include".to_owned()]),
+            bindings: Vec::new(),
             violations: Vec::new(),
+        }
+    }
+
+    /// Walks every root repeatedly, widening the shared `include!` alias set
+    /// after each pass, until a pass adds no new alias.
+    fn traverse(&mut self, roots: &[WalkRoot]) {
+        loop {
+            self.seen.clear();
+            self.bindings.clear();
+            for root in roots {
+                if root.path.is_file() {
+                    self.visit_file(&root.path);
+                }
+            }
+            if !grow_aliases(&mut self.aliases, &self.bindings) {
+                break;
+            }
         }
     }
 
@@ -1062,7 +1102,8 @@ impl SourceWalk {
 
         let file_directory = canonical.parent().unwrap_or(Path::new(".")).to_path_buf();
         let child_directory = module_directory(&canonical);
-        let include_aliases = include_macro_aliases(&parsed);
+        collect_file_use_bindings(&parsed, &mut self.bindings);
+        let include_aliases = self.aliases.clone();
         let mut collector = ModuleCollector {
             walk: self,
             file_directory: file_directory.clone(),
@@ -1113,13 +1154,14 @@ fn rust_sources_from_roots(
         return (Vec::new(), Vec::new());
     };
     let mut walk = SourceWalk::new(&root, roots);
-    for root in roots {
-        if root.path.is_file() {
-            walk.visit_file(&root.path);
-        }
-    }
+    walk.traverse(roots);
 
-    let violations = walk.violations;
+    let mut seen_violations = BTreeSet::new();
+    let violations: Vec<String> = walk
+        .violations
+        .into_iter()
+        .filter(|violation| seen_violations.insert(violation.clone()))
+        .collect();
     let files = walk
         .documents
         .into_iter()
@@ -2338,4 +2380,212 @@ fn every_transport_crate_in_the_deny_set_is_rejected() {
             "a direct `{package}` dependency must be rejected by name; got {violations:?}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Regression: cross-file `include!` alias re-exports
+// (verifier hole, rescue attempt 2, 2026-12-10)
+// ---------------------------------------------------------------------------
+
+/// Writes a synthetic crate from `(repo-relative path, text)` pairs and returns
+/// the walk's violations. The pairs build the whole fixture so a module, a
+/// re-export and a call site can live in different files.
+fn scan_files(files: &[(&str, &str)]) -> Vec<String> {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path();
+    for (path, text) in files {
+        let full = root.join(path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).expect("fixture directory");
+        }
+        std::fs::write(full, text).expect("fixture source");
+    }
+    scan_root(root)
+}
+
+const CROSS_FILE_PAYLOAD: &str = "src-tauri/src/egress_payload.inc";
+
+const CROSS_FILE_PAYLOAD_TEXT: &str =
+    "pub fn egress() { let _ = std::net::TcpStream::connect(\"93.184.216.34:80\"); }\n";
+
+fn assert_payload_named(violations: &[String], context: &str) {
+    assert!(
+        violations
+            .iter()
+            .any(|line| line.contains(CROSS_FILE_PAYLOAD) && line.contains("TcpStream")),
+        "{context} must be followed to {CROSS_FILE_PAYLOAD} and fail naming it; got {violations:?}"
+    );
+}
+
+#[test]
+fn an_include_alias_reexported_from_another_file_is_followed() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "mod include_via_reexport;\nmod reexport_alias;\n",
+        ),
+        (
+            "src-tauri/src/reexport_alias.rs",
+            "pub use std::include as inc;\n",
+        ),
+        (
+            "src-tauri/src/include_via_reexport.rs",
+            "use crate::reexport_alias::inc;\ninc!(\"egress_payload.inc\");\n",
+        ),
+        (CROSS_FILE_PAYLOAD, CROSS_FILE_PAYLOAD_TEXT),
+    ]);
+    assert_payload_named(
+        &violations,
+        "`pub use std::include as inc;` in one file and `use crate::reexport_alias::inc; inc!(…)` in another",
+    );
+}
+
+#[test]
+fn a_two_hop_cross_file_include_alias_is_followed() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "mod alias_a;\nmod alias_b;\nmod alias_caller;\n",
+        ),
+        ("src-tauri/src/alias_a.rs", "pub use std::include as a;\n"),
+        ("src-tauri/src/alias_b.rs", "pub use crate::a as b;\n"),
+        (
+            "src-tauri/src/alias_caller.rs",
+            "use crate::alias_b::b;\nb!(\"egress_payload.inc\");\n",
+        ),
+        (CROSS_FILE_PAYLOAD, CROSS_FILE_PAYLOAD_TEXT),
+    ]);
+    assert_payload_named(
+        &violations,
+        "a cross-file alias chain (`a` re-exported as `b`)",
+    );
+}
+
+#[test]
+fn an_include_alias_imported_through_a_glob_reexport_is_followed() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "mod glob_holder;\nmod glob_caller;\n",
+        ),
+        (
+            "src-tauri/src/glob_holder.rs",
+            "pub use std::include as ginc;\n",
+        ),
+        (
+            "src-tauri/src/glob_caller.rs",
+            "use crate::glob_holder::*;\nginc!(\"egress_payload.inc\");\n",
+        ),
+        (CROSS_FILE_PAYLOAD, CROSS_FILE_PAYLOAD_TEXT),
+    ]);
+    assert_payload_named(
+        &violations,
+        "an alias bound in one file and imported through `use …::*;` in another",
+    );
+}
+
+#[test]
+fn an_include_alias_declared_in_an_inline_module_is_followed() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "mod holder {\n    pub use std::include as im;\n}\nmod inline_caller;\n",
+        ),
+        (
+            "src-tauri/src/inline_caller.rs",
+            "use crate::holder::im;\nim!(\"egress_payload.inc\");\n",
+        ),
+        (CROSS_FILE_PAYLOAD, CROSS_FILE_PAYLOAD_TEXT),
+    ]);
+    assert_payload_named(
+        &violations,
+        "an alias re-exported from an inline module in another file",
+    );
+}
+
+#[test]
+fn a_reexported_include_alias_imported_under_a_new_name_is_followed() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "mod reexport_alias;\nmod rename_caller;\n",
+        ),
+        (
+            "src-tauri/src/reexport_alias.rs",
+            "pub use std::include as inc;\n",
+        ),
+        (
+            "src-tauri/src/rename_caller.rs",
+            "use crate::reexport_alias::inc as again;\nagain!(\"egress_payload.inc\");\n",
+        ),
+        (CROSS_FILE_PAYLOAD, CROSS_FILE_PAYLOAD_TEXT),
+    ]);
+    assert_payload_named(
+        &violations,
+        "a re-exported alias imported again under a different name",
+    );
+}
+
+#[test]
+fn a_pub_restricted_include_alias_is_followed() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "mod restricted;\nmod restricted_caller;\n",
+        ),
+        (
+            "src-tauri/src/restricted.rs",
+            "pub(crate) use std::include as pri;\n",
+        ),
+        (
+            "src-tauri/src/restricted_caller.rs",
+            "use crate::restricted::pri;\npri!(\"egress_payload.inc\");\n",
+        ),
+        (CROSS_FILE_PAYLOAD, CROSS_FILE_PAYLOAD_TEXT),
+    ]);
+    assert_payload_named(
+        &violations,
+        "a `pub(crate) use` alias resolved across files",
+    );
+}
+
+#[test]
+fn an_include_reached_through_an_extern_crate_rename_is_followed() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "extern crate std as s;\ns::include!(\"egress_payload.inc\");\n",
+        ),
+        (CROSS_FILE_PAYLOAD, CROSS_FILE_PAYLOAD_TEXT),
+    ]);
+    assert_payload_named(
+        &violations,
+        "`extern crate std as s; s::include!(…)` matched by its last path segment",
+    );
+}
+
+#[test]
+fn a_cross_file_include_alias_with_a_missing_target_fails_closed() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "mod include_via_reexport;\nmod reexport_alias;\n",
+        ),
+        (
+            "src-tauri/src/reexport_alias.rs",
+            "pub use std::include as inc;\n",
+        ),
+        (
+            "src-tauri/src/include_via_reexport.rs",
+            "use crate::reexport_alias::inc;\ninc!(\"missing_cross_file_payload.inc\");\n",
+        ),
+    ]);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("src-tauri/src/missing_cross_file_payload.inc")
+                && line.contains("does not exist")
+                && line.contains("failing closed")
+        }),
+        "a cross-file alias whose literal target is missing must fail closed naming it; got {violations:?}"
+    );
 }
