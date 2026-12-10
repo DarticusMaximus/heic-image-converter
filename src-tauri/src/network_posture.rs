@@ -51,21 +51,26 @@
 //!   scanned file that cannot be read or parsed, fail the gate naming the file.
 //!
 //!   A literal `#[path = "…"]` on a file-backed `mod` is followed too, relative
-//!   to the declaring file's directory, whatever the target's extension and
+//!   to the current module directory, whatever the target's extension and
 //!   including a `path` nested in `cfg_attr`. Every cfg-selected candidate that
-//!   exists is read. A direct, unconditional `#[path]` replaces the default
-//!   location; when a candidate came through `cfg_attr`, the default location is
-//!   also resolved, because a false predicate leaves rustc compiling it — and a
-//!   missing default fails closed unless the declaration itself carries
-//!   `#[cfg(…)]`. A missing literal `#[path]` target fails closed only when the
-//!   declaration is not gated by `#[cfg]`/`#[cfg_attr]`. A plain `mod name;`
-//!   declared in a file reached by `include!` or by a file `#[path]` target is
-//!   resolved beside that file (`name.rs`, then `name/mod.rs`) and recursed, with
-//!   a missing ungated module failing closed; a plain-module file reached that
-//!   way uses the ordinary `foo.rs` → `foo/` or `mod.rs` rule for its own
-//!   children. Ordinary `mod name;` in a file found by the package-tree or
-//!   inline-directory walk is not resolved by name, because that walk already
-//!   scans every `.rs` under the directory.
+//!   exists is read. Inline modules advance the current directory
+//!   (`<current>/name`), and a literal `#[path]` on one replaces it with
+//!   `<current>/<candidate>`; nested inline modules compose. A direct,
+//!   unconditional `#[path]` replaces the default location, while a candidate
+//!   that came through `cfg_attr` also leaves the default location in force
+//!   because a false predicate keeps rustc compiling it. If any conditional
+//!   candidate exists, a missing default is not fatal (no artifact can ship on
+//!   the cfg where the default is live); when no candidate exists, a missing
+//!   default fails closed unless the declaration carries `#[cfg(…)]`. A missing
+//!   literal `#[path]` target fails closed only when the declaration is not
+//!   gated by `#[cfg]`/`#[cfg_attr]`. A plain `mod name;` declared in a file
+//!   reached by `include!` or by a file `#[path]` target is resolved beside that
+//!   file (`name.rs`, then `name/mod.rs`) and recursed, with a missing ungated
+//!   module failing closed; a plain-module file reached that way uses the
+//!   ordinary `foo.rs` → `foo/` or `mod.rs` rule for its own children. Ordinary
+//!   `mod name;` in a file found by the package-tree or inline-directory walk is
+//!   not resolved by name, because that walk already scans every `.rs` under the
+//!   directory.
 //!
 //!   Because the scan is over the directory tree, reachability is irrelevant: a
 //!   decoy layout, an unreferenced file, a raw identifier, a `#[path]`
@@ -1100,7 +1105,9 @@ struct IncludeCollector<'a> {
     walk: &'a mut SourceWalk,
     file: String,
     file_directory: PathBuf,
-    plain_mod_directory: Option<PathBuf>,
+    module_directory: PathBuf,
+    inline_depth: usize,
+    resolve_plain_mods: bool,
     include_aliases: BTreeSet<String>,
 }
 
@@ -1108,47 +1115,78 @@ impl<'ast> Visit<'ast> for IncludeCollector<'_> {
     fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
         let candidates = path_attribute_candidates(&item.attrs);
         let name = item.ident.unraw().to_string();
-        if item.content.is_some() {
-            // `#[path]` on an inline module retargets its child modules to that
-            // directory; rustc resolves children there, so scan the whole tree.
-            // A conditional `#[path]` also leaves the default child directory in
-            // force when its predicate is false.
-            for candidate in &candidates.values {
-                let path = self.file_directory.join(candidate);
-                if path.is_dir() || path.is_file() {
-                    self.walk.walk_path_directory(&path);
-                }
-            }
-            if candidates.conditional {
-                if let Some(directory) = self.plain_mod_directory.clone() {
-                    let default = directory.join(&name);
-                    if default.is_dir() {
-                        self.walk.walk_path_directory(&default);
+        if let Some((_, items)) = &item.content {
+            // An inline module advances the module directory: `<current>/name`
+            // by default, `<current>/<candidate>` for a literal `#[path]`. A
+            // conditional `#[path]` follows every existing candidate directory
+            // and also the default, because a false predicate falls back to it.
+            let mut directories = Vec::new();
+            if candidates.values.is_empty() {
+                directories.push(self.module_directory.join(&name));
+            } else if candidates.conditional {
+                for candidate in &candidates.values {
+                    let path = self.module_directory.join(candidate);
+                    if path.is_dir() || path.is_file() {
+                        self.walk.walk_path_directory(&path);
+                        directories.push(path);
                     }
                 }
-            }
-        } else {
-            let mut followed = false;
-            for candidate in &candidates.values {
-                let path = self.file_directory.join(candidate);
-                if path.is_file() {
-                    self.walk.scan_file(&path, Reach::PathFile);
-                    followed = true;
+                directories.push(self.module_directory.join(&name));
+            } else {
+                for candidate in &candidates.values {
+                    let path = self.module_directory.join(candidate);
+                    if path.is_dir() || path.is_file() {
+                        self.walk.walk_path_directory(&path);
+                    }
+                    directories.push(path);
                 }
             }
-            if candidates.values.is_empty() {
-                self.resolve_plain_mod(&name, &item.attrs, is_cfg_gated);
+            let outer_directory = self.module_directory.clone();
+            let outer_depth = self.inline_depth;
+            for directory in directories {
+                self.module_directory = directory;
+                self.inline_depth = outer_depth + 1;
+                for child in items {
+                    self.visit_item(child);
+                }
+            }
+            self.module_directory = outer_directory;
+            self.inline_depth = outer_depth;
+        } else {
+            // At a file's top level `#[path]` is relative to the file's own
+            // directory; inside an inline module it is relative to the advanced
+            // module directory.
+            let path_base = if self.inline_depth == 0 {
+                self.file_directory.clone()
             } else {
-                if !followed && !is_cfg_gated(&item.attrs) {
+                self.module_directory.clone()
+            };
+            if candidates.values.is_empty() {
+                if self.resolve_plain_mods {
+                    self.scan_default_module(&name, !is_cfg_gated(&item.attrs));
+                }
+            } else {
+                let mut followed = false;
+                for candidate in &candidates.values {
+                    let path = path_base.join(candidate);
+                    if path.is_file() {
+                        self.walk.scan_file(&path, Reach::PathFile);
+                        followed = true;
+                    }
+                }
+                if candidates.conditional {
+                    if self.resolve_plain_mods {
+                        // A live candidate means a missing default cannot ship.
+                        let fail_default = !followed && !has_cfg_attribute(&item.attrs);
+                        self.scan_default_module(&name, fail_default);
+                    }
+                } else if !followed && !is_cfg_gated(&item.attrs) {
                     self.walk.missing_path_target(
                         &self.file,
                         &name,
                         &candidates.values,
-                        &self.file_directory,
+                        &path_base,
                     );
-                }
-                if candidates.conditional {
-                    self.resolve_plain_mod(&name, &item.attrs, has_cfg_attribute);
                 }
             }
         }
@@ -1173,22 +1211,14 @@ impl<'ast> Visit<'ast> for IncludeCollector<'_> {
 
 impl IncludeCollector<'_> {
     /// Resolves a plain `mod name;` declaration (or the default left in force by
-    /// a conditional `#[path]`) beside this file or in its ordinary module
-    /// directory, according to the current reach. Scanned children use the plain
-    /// module rule for their own children. A missing module fails closed unless
-    /// `gated` says the declaration may have been compiled out.
-    fn resolve_plain_mod(
-        &mut self,
-        name: &str,
-        attributes: &[syn::Attribute],
-        gated: fn(&[syn::Attribute]) -> bool,
-    ) {
-        let Some(directory) = self.plain_mod_directory.clone() else {
-            return;
-        };
+    /// a conditional `#[path]`) against the current module directory. Scanned
+    /// children use the plain module rule for their own children. A missing
+    /// module fails closed only when `fail_closed` says it could not have been
+    /// compiled out.
+    fn scan_default_module(&mut self, name: &str, fail_closed: bool) {
         let candidates = [
-            directory.join(format!("{name}.rs")),
-            directory.join(name).join("mod.rs"),
+            self.module_directory.join(format!("{name}.rs")),
+            self.module_directory.join(name).join("mod.rs"),
         ];
         let mut followed = false;
         for candidate in &candidates {
@@ -1197,7 +1227,7 @@ impl IncludeCollector<'_> {
                 followed = true;
             }
         }
-        if !followed && !gated(attributes) {
+        if !followed && fail_closed {
             self.walk.missing_module(&self.file, name, &candidates);
         }
     }
@@ -1493,14 +1523,10 @@ impl SourceWalk {
         };
 
         let file_directory = canonical.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let plain_mod_directory = if reach.resolves_plain_mods() {
-            Some(if reach.owns_its_directory() {
-                file_directory.clone()
-            } else {
-                module_directory(&canonical)
-            })
+        let module_directory = if reach.owns_its_directory() {
+            file_directory.clone()
         } else {
-            None
+            module_directory(&canonical)
         };
         collect_file_use_bindings(&parsed, &mut self.bindings);
         let include_aliases = self.aliases.clone();
@@ -1508,7 +1534,9 @@ impl SourceWalk {
             walk: self,
             file: relative,
             file_directory,
-            plain_mod_directory,
+            module_directory,
+            inline_depth: 0,
+            resolve_plain_mods: reach.resolves_plain_mods(),
             include_aliases,
         };
         collector.visit_file(&parsed);
@@ -2415,15 +2443,14 @@ fn a_missing_conditional_path_default_fails_closed() {
         ),
         (
             "probe-data/holder.rs",
-            "#[cfg_attr(windows, path = \"decoy.rs\")]\nmod egress;\n",
+            "#[cfg_attr(windows, path = \"absent_decoy.rs\")]\nmod egress;\n",
         ),
-        ("probe-data/decoy.rs", "pub fn benign() {}\n"),
     ]);
     assert!(
         violations.iter().any(|line| {
             line.contains("probe-data/egress.rs") && line.contains("failing closed")
         }),
-        "a conditional `#[path]` whose default is missing and ungated must fail closed naming it; got {violations:?}"
+        "a conditional `#[path]` with no candidate and a missing default must fail closed naming it; got {violations:?}"
     );
 }
 
@@ -2443,6 +2470,131 @@ fn a_missing_conditional_path_default_in_a_gated_module_is_skipped() {
     assert!(
         violations.is_empty(),
         "a cfg-gated module with a missing conditional-path default may be compiled out and must be skipped; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_path_in_an_inline_module_resolves_against_the_inline_directory() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "include!(\"../../data/holder.rs\");\n",
+        ),
+        (
+            "data/holder.rs",
+            "mod outer { #[path = \"egress.rs\"] mod deep; }\n",
+        ),
+        ("data/egress.rs", "pub fn benign() {}\n"),
+        ("data/outer/egress.rs", "use std::net::TcpStream;\n"),
+    ]);
+    assert!(
+        violations
+            .iter()
+            .any(|line| line.contains("data/outer/egress.rs") && line.contains("std::net::")),
+        "a `#[path]` inside an inline module is relative to `<dir>/outer`, so `data/outer/egress.rs` must be caught; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_conditional_path_in_an_inline_module_falls_back_to_the_inline_default() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "include!(\"../../data/holder.rs\");\n",
+        ),
+        (
+            "data/holder.rs",
+            "mod outer { #[cfg_attr(windows, path = \"decoy.rs\")] mod egress; }\n",
+        ),
+        ("data/outer/decoy.rs", "pub fn benign() {}\n"),
+        ("data/outer/egress.rs", "use std::net::TcpStream;\n"),
+    ]);
+    assert!(
+        violations
+            .iter()
+            .any(|line| line.contains("data/outer/egress.rs") && line.contains("std::net::")),
+        "a conditional `#[path]` inside an inline module must scan the inline default `data/outer/egress.rs`; got {violations:?}"
+    );
+}
+
+#[test]
+fn nested_inline_modules_advance_the_directory_for_plain_children() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "include!(\"../../data/holder.rs\");\n",
+        ),
+        ("data/holder.rs", "mod a { mod b { mod c; } }\n"),
+        ("data/a/b/c.rs", "use std::net::TcpStream;\n"),
+    ]);
+    assert!(
+        violations
+            .iter()
+            .any(|line| line.contains("data/a/b/c.rs") && line.contains("std::net::")),
+        "nested inline modules must compose (`mod a {{ mod b {{ mod c; }} }}` → `data/a/b/c.rs`); got {violations:?}"
+    );
+}
+
+#[test]
+fn a_direct_path_on_an_inline_module_is_relative_to_the_inline_directory() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "include!(\"../../data/holder.rs\");\n",
+        ),
+        (
+            "data/holder.rs",
+            "mod outer { #[path = \"sub\"] mod inner { mod c; } }\n",
+        ),
+        ("data/outer/sub/c.rs", "use std::net::TcpStream;\n"),
+    ]);
+    assert!(
+        violations
+            .iter()
+            .any(|line| line.contains("data/outer/sub/c.rs") && line.contains("std::net::")),
+        "a direct `#[path]` on an inline module must resolve under the inline directory (`data/outer/sub`); got {violations:?}"
+    );
+}
+
+#[test]
+fn a_conditional_path_with_a_live_candidate_and_missing_default_stays_clean() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "include!(\"../../probe-data/holder.rs\");\n",
+        ),
+        (
+            "probe-data/holder.rs",
+            "#[cfg_attr(windows, path = \"decoy.rs\")]\nmod egress;\n",
+        ),
+        ("probe-data/decoy.rs", "pub fn benign() {}\n"),
+    ]);
+    assert!(
+        violations.is_empty(),
+        "a live conditional-path candidate makes a missing default unshippable, so no violation is reported; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_package_tree_conditional_path_with_a_live_candidate_stays_clean() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
+    std::fs::write(
+        root.join("src-tauri/src/lib.rs"),
+        "#[cfg_attr(unix, path = \"real_unix.rs\")]\nmod x;\n",
+    )
+    .expect("lib.rs");
+    std::fs::write(
+        root.join("src-tauri/src/real_unix.rs"),
+        "pub fn real() {}\n",
+    )
+    .expect("real_unix.rs");
+
+    let violations = scan_root(root);
+    assert!(
+        violations.is_empty(),
+        "a package-tree file with a live conditional-path candidate and no default must stay clean; got {violations:?}"
     );
 }
 
