@@ -1,0 +1,10 @@
+ 1240 execve("/tmp/.mount_heicimQ4xT2/usr/bin/heic-image-converter", ["/tmp/.mount_heicimQ4xT2/usr/bin/heic-image-converter"], 0x7ffdd00d2e88 /* 68 vars */) = 0
+ 1240 socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0) = 3
+ 1240 connect(3, {sa_family=AF_UNIX, sun_path="/run/user/1000/bus"}, 110) = 0
+ 1240 socket(AF_VSOCK, SOCK_STREAM|SOCK_CLOEXEC, 0) = 15
+ 1240 connect(15, {sa_family=AF_VSOCK, sin_port=htons(1024), svm_cid=2, svm_flags=0}, 16) = -1 ENETUNREACH (Network is unreachable)
+ 1367 execve("/usr/bin/bwrap", ["bwrap", "--unshare-all", "--die-with-parent", "--ro-bind", "/tmp/.mount_heicimQ4xT2", "/tmp/.mount_heicimQ4xT2"], 0x7fff5c1a0e10 /* 66 vars */) = 0
+ 1367 execve("/tmp/.mount_heicimQ4xT2/usr/lib/webkit2gtk-4.1/WebKitNetworkProcess", ["WebKitNetworkProcess", "14", "16", "14"], 0x7fff5c1a1120 /* 57 vars */) = 0
+ 1367 socketpair(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0, [8, 10]) = 0
+ 1389 execve("/tmp/.mount_heicimQ4xT2/usr/lib/webkit2gtk-4.1/WebKitWebProcess", ["WebKitWebProcess", "20", "24"], 0x7fff5c1a1450 /* 57 vars */) = 0
+ 1389 sendmsg(12, {msg_name=NULL, msg_namelen=0, msg_iov=[{iov_base="\x0c\x00\x00\x00", iov_len=4}], msg_iovlen=1, msg_controllen=0, msg_flags=0}, MSG_NOSIGNAL) = 4

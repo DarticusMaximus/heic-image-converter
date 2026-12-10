@@ -25,8 +25,10 @@ audited uid cannot write, and the container's self-report is streamed over its
 stdout. The host copies the trace out after the container exits, checks its
 SHA-256 and size against the root-side report, and refuses evidence it cannot
 attribute to the run. The app is stopped with SIGTERM and SIGKILLed after 10 s
-if it does not exit. A trace that did not cover the app and a WebKit helper, or
-that names AF_INET/AF_INET6, fails the run.
+if it does not exit. The capture also records io_uring_setup and io_uring_enter
+so a ring-submitted socket/connect is seen. A trace that did not cover the app
+and a WebKit helper, that names any socket/sockaddr family other than AF_UNIX or
+AF_NETLINK, or that submits an io_uring operation, fails the run.
 
   --inject-network  Negative control, valid only alongside exactly one artifact
                     path. The run is identical except the app launch carries
@@ -316,7 +318,7 @@ find_app_pid() {
 
 (
   umask 077
-  exec env APPIMAGE_EXTRACT_AND_RUN=1 strace -f -qq -e trace=network,execve -o "$trace" \
+  exec env APPIMAGE_EXTRACT_AND_RUN=1 strace -f -qq -e trace=network,execve,io_uring_setup,io_uring_enter -o "$trace" \
     setpriv --reuid="$app_uid" --regid="$app_gid" --clear-groups \
     env HOME="$app_home" XDG_RUNTIME_DIR=/run/user/1000 DISPLAY=:99 \
     bash -c "$launch_wrapper" hic-trace-launch "$app" "$photos"
