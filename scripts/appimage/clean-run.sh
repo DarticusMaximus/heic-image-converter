@@ -10,6 +10,13 @@ die() {
   exit 1
 }
 
+reject() {
+  local status=$1
+  shift
+  printf '%s\n' "$*" >&2
+  exit "$status"
+}
+
 usage() {
   cat <<'EOF'
 Usage: scripts/appimage/clean-run.sh [--inject-network] <path-to-AppImage>
@@ -20,15 +27,25 @@ container's network removed, refuse to certify unless /sys/class/net lists only
 lo and an outbound probe fails, prove a window appears, then send ctrl+Return
 and prove the three fixtures convert to three valid JPEGs with the sources
 byte-identical. A root entrypoint starts the app as uid 1000 with setpriv and
-traces it from the root side; the trace lives in a root-owned directory the
+traces it from the root side; the capture lives in a root-owned directory the
 audited uid cannot write, and the container's self-report is streamed over its
-stdout. The host copies the trace out after the container exits, checks its
-SHA-256 and size against the root-side report, and refuses evidence it cannot
-attribute to the run. The app is stopped with SIGTERM and SIGKILLed after 10 s
-if it does not exit. The capture also records io_uring_setup and io_uring_enter
-so a ring-submitted socket/connect is seen. A trace that did not cover the app
-and a WebKit helper, that names any socket/sockaddr family other than AF_UNIX or
-AF_NETLINK, or that submits an io_uring operation, fails the run.
+stdout. strace writes one file per process (-ff) in a root-owned directory; the
+host copies the set out after the container exits, checks a manifest of every
+file (name, size, SHA-256) against the root-side report, and refuses evidence it
+cannot attribute to the run. Every process trace file must end with strace's
+termination marker, and the tracer's own exit status must be the exit its launch
+process recorded, so a capture cut short or a tracer that stopped early cannot
+pass. The app is stopped with SIGTERM and SIGKILLed after 10 s if it does not
+exit; the app's own termination record is reported as app_exit, and app_status is
+0 only when the app ended under the run's own shutdown and the capture is
+complete. The AppImage runtime reports its signal-terminated child as 127
+(type2-runtime's EXIT_EXECERROR), so the tracer status is checked against the
+launch process's recorded exit rather than required to be zero; a nonzero tracer
+status the completed trace does not account for fails the run. The capture also
+records io_uring_setup and io_uring_enter so a ring-submitted socket/connect is
+seen. A trace that did not cover the app and a WebKit helper, that names any
+socket/sockaddr family other than AF_UNIX or AF_NETLINK, or that submits an
+io_uring operation, fails the run.
 
   --inject-network  Negative control, valid only alongside exactly one artifact
                     path. The run is identical except the app launch carries
@@ -42,14 +59,18 @@ AF_NETLINK, or that submits an io_uring operation, fails the run.
 
 Environment:
   HIC_CONTAINER_ENGINE  Container engine (default: docker, else podman).
-  HIC_TRACE_COPY        Host path to copy the audited trace to before the
-                        evidence directory is removed. The trace is kept only
-                        when this is set; nothing outside the run retains it
-                        otherwise.
+  HIC_TRACE_COPY        Host directory to copy the audited per-process trace
+                        files to before the evidence directory is removed. The
+                        trace is kept only when this is set; nothing outside the
+                        run retains it otherwise.
   HIC_FORGERY_CONTROL   Test-only negative control. When set to 1, the host
-                        replaces the copied trace with the committed clean trace
-                        before auditing it. A provenance-verified run must exit
-                        non-zero; exit 0 means forged evidence was accepted.
+                        replaces the copied trace set with the committed clean
+                        trace before auditing it. A provenance-verified run must
+                        exit non-zero; exit 0 means forged evidence was accepted.
+  HIC_TRUNCATE_CONTROL  Test-only negative control. When set to 1, the host
+                        drops the final record from the app's copied trace file
+                        after the provenance check, so the completeness check
+                        must refuse the capture. It can only fail a run.
 
 The image installs ubuntu-desktop-minimal (the host libraries a stock Ubuntu
 24.04 desktop has), fuse3, xvfb, xdotool, strace, and fonts-dejavu-core. The
@@ -166,7 +187,8 @@ app_uid=1000
 app_gid=1000
 app_home=/home/tester
 evidence=/run/hic-evidence
-trace=$evidence/hic-network.trace
+trace_dir=$evidence/trace
+trace_prefix=$trace_dir/hic-network.trace
 
 as_app() {
   setpriv --reuid="$app_uid" --regid="$app_gid" --clear-groups -- "$@"
@@ -187,6 +209,7 @@ fi
 echo "clean: entrypoint: $(id -un) (uid=$(id -u), gid=$(id -g)); app: uid=$app_uid gid=$app_gid"
 
 install -d -m 0700 -o root -g root "$evidence"
+install -d -m 0700 -o root -g root "$trace_dir"
 
 if ! fusermount3="$(command -v fusermount3)"; then
   echo "clean: missing prerequisite: fusermount3 is not on PATH; the AppImage runtime mounts its squashfs with it, so install fuse3" >&2
@@ -318,7 +341,8 @@ find_app_pid() {
 
 (
   umask 077
-  exec env APPIMAGE_EXTRACT_AND_RUN=1 strace -f -qq -e trace=network,execve,io_uring_setup,io_uring_enter -o "$trace" \
+  exec env APPIMAGE_EXTRACT_AND_RUN=1 strace -ff -q -e trace=network,execve,io_uring_setup,io_uring_enter -o "$trace_prefix" \
+    bash -c 'printf "%s\n" "$$" > "$1"; shift; exec "$@"' hic-trace-launch "$evidence/main_tracee.pid" \
     setpriv --reuid="$app_uid" --regid="$app_gid" --clear-groups \
     env HOME="$app_home" XDG_RUNTIME_DIR=/run/user/1000 DISPLAY=:99 \
     bash -c "$launch_wrapper" hic-trace-launch "$app" "$photos"
@@ -499,7 +523,7 @@ echo "clean: app alive after the output and source checks (pid $app_pid)"
 
 shutdown="already-exited"
 shutdown_s="0.0"
-app_status=0
+tracer_status=0
 strace_stop="exited"
 strace_wait_s="0.0"
 if still_running "$app_pid"; then
@@ -518,6 +542,7 @@ if still_running "$app_pid"; then
   done
   shutdown_s="$(awk -v ms=$(( ($(date +%s%N) - term_ns) / 1000000 )) 'BEGIN { printf "%.1f", ms / 1000 }')"
 fi
+app_pid_seen=$app_pid
 app_pid=""
 
 wait_strace() {
@@ -541,32 +566,161 @@ if ! wait_strace $(( strace_start_ns + 10000000000 )); then
   fi
 fi
 strace_wait_s="$(awk -v ms=$(( ($(date +%s%N) - strace_start_ns) / 1000000 )) 'BEGIN { printf "%.1f", ms / 1000 }')"
-wait "$strace_pid" || app_status=$?
+wait "$strace_pid" || tracer_status=$?
 strace_pid=""
 
-if [[ ! -f "$trace" ]]; then
-  echo "clean: the traced run did not write the trace at $trace" >&2
+if [[ ! -d "$trace_dir" ]]; then
+  echo "clean: the traced run did not write a trace directory at $trace_dir" >&2
   exit 44
 fi
-trace_owner="$(stat -c %u:%g -- "$trace")"
-trace_mode="$(stat -c %a -- "$trace")"
-trace_size="$(stat -c %s -- "$trace")"
-trace_sha256="$(sha256sum -- "$trace" | awk '{ print $1 }')"
-trace_lines="$(wc -l < "$trace" | tr -d ' ')"
+main_tracee_pid=""
+if [[ -f "$evidence/main_tracee.pid" ]]; then
+  main_tracee_pid="$(cat -- "$evidence/main_tracee.pid")"
+fi
+if [[ ! "$main_tracee_pid" =~ ^[0-9]+$ ]]; then
+  echo "clean: the traced launch did not record the pid of its main tracee; the capture cannot be attributed to the launch" >&2
+  exit 44
+fi
+app_trace=$trace_prefix.$app_pid_seen
+main_trace=$trace_prefix.$main_tracee_pid
+if [[ ! -f "$app_trace" ]]; then
+  echo "clean: no trace file for the app process $app_pid_seen ($app_trace); the capture did not cover the app" >&2
+  exit 49
+fi
+if [[ ! -f "$main_trace" ]]; then
+  echo "clean: no trace file for the launch process $main_tracee_pid ($main_trace); the capture did not start with the launch" >&2
+  exit 47
+fi
+
+terminal_marker() {
+  awk 'NF { last = $0 } END { print last }' "$1"
+}
+
+marker_outcome() {
+  local marker=$1
+  if [[ "$marker" =~ ^\+\+\+\ exited\ with\ ([0-9]+)\ \+\+\+$ ]]; then
+    printf 'exited-%s\n' "${BASH_REMATCH[1]}"
+  elif [[ "$marker" =~ ^\+\+\+\ killed\ by\ SIG([A-Z0-9]+)(\ \(core\ dumped\))?\ \+\+\+$ ]]; then
+    printf 'killed-SIG%s\n' "${BASH_REMATCH[1]}"
+  else
+    printf 'unterminated\n'
+  fi
+}
+
+signal_status() {
+  case "$1" in
+    HUP) printf '129\n' ;;
+    INT) printf '130\n' ;;
+    QUIT) printf '131\n' ;;
+    KILL) printf '137\n' ;;
+    SEGV) printf '139\n' ;;
+    PIPE) printf '141\n' ;;
+    ALRM) printf '142\n' ;;
+    TERM) printf '143\n' ;;
+    *) printf '1\n' ;;
+  esac
+}
+
+trace_files=0
+trace_bytes=0
+trace_lines=0
+trace_unterminated=0
+unterminated_list=""
+for trace_file in "$trace_prefix".*; do
+  [[ -f "$trace_file" ]] || continue
+  trace_files=$((trace_files + 1))
+  trace_bytes=$((trace_bytes + $(stat -c %s -- "$trace_file")))
+  trace_lines=$((trace_lines + $(wc -l < "$trace_file" | tr -d ' ')))
+  file_owner="$(stat -c %u:%g -- "$trace_file")"
+  file_mode="$(stat -c %a -- "$trace_file")"
+  if [[ "$file_owner" != "0:0" || "$file_mode" != "600" ]]; then
+    echo "clean: refusing to certify: $trace_file is owned $file_owner mode $file_mode, not root mode 600" >&2
+    exit 45
+  fi
+  file_marker="$(terminal_marker "$trace_file")"
+  if [[ "$(marker_outcome "$file_marker")" == "unterminated" ]]; then
+    trace_unterminated=$((trace_unterminated + 1))
+    unterminated_list="$unterminated_list $(basename -- "$trace_file")"
+  fi
+done
+if [[ "$trace_files" -eq 0 ]]; then
+  echo "clean: the traced run wrote no per-process trace files in $trace_dir" >&2
+  exit 44
+fi
+trace_owner="$(stat -c %u:%g -- "$app_trace")"
+trace_mode="$(stat -c %a -- "$app_trace")"
+trace_manifest_sha256="$(
+  cd "$trace_dir" || exit 1
+  for trace_file in hic-network.trace.*; do
+    printf '%s %s %s\n' "$trace_file" "$(stat -c %s -- "$trace_file")" "$(sha256sum -- "$trace_file" | awk '{ print $1 }')"
+  done | LC_ALL=C sort | sha256sum | awk '{ print $1 }'
+)"
 evidence_dir_mode="$(stat -c %a -- "$evidence")"
 strace_err_sha256="$(sha256sum -- "$evidence/hic-network.stderr" | awk '{ print $1 }')"
 strace_err_size="$(stat -c %s -- "$evidence/hic-network.stderr")"
-if [[ "$trace_owner" != "0:0" || "$trace_mode" != "600" ]]; then
-  echo "clean: refusing to certify: the trace is owned $trace_owner mode $trace_mode, not root mode 600" >&2
-  exit 45
-fi
 if [[ "$evidence_dir_mode" != "700" ]]; then
   echo "clean: refusing to certify: the evidence directory is mode $evidence_dir_mode, not 700" >&2
   exit 45
 fi
 
+app_marker="$(terminal_marker "$app_trace")"
+main_marker="$(terminal_marker "$main_trace")"
+app_exit="$(marker_outcome "$app_marker")"
+tracer_exit="$(marker_outcome "$main_marker")"
+app_exit_status=0
+case "$app_exit" in
+  exited-*) app_exit_status="${app_exit#exited-}" ;;
+  killed-SIG*) app_exit_status="$(signal_status "${app_exit#killed-SIG}")" ;;
+esac
+app_trace_execve=no
+if grep -q 'execve(.*heic-image-converter"' "$app_trace"; then
+  app_trace_execve=yes
+fi
+
+if [[ "$strace_stop" != "exited" ]]; then
+  echo "clean: refusing to certify: the run stopped the tracer ($strace_stop) after the app stopped; a capture the run had to kill cannot certify the app's whole lifetime" >&2
+  exit 46
+fi
+if [[ "$trace_unterminated" -ne 0 ]]; then
+  echo "clean: refusing to certify: $trace_unterminated of $trace_files per-process trace files end without a strace termination marker:$unterminated_list; the capture was cut short" >&2
+  exit 48
+fi
+if [[ "$app_exit" == "unterminated" ]]; then
+  echo "clean: refusing to certify: the app process $app_pid_seen has no termination record in its trace file; the capture does not cover the app's whole lifetime" >&2
+  exit 49
+fi
+if [[ "$tracer_exit" == "unterminated" ]]; then
+  echo "clean: refusing to certify: the launch process $main_tracee_pid has no termination record; the tracer did not exit cleanly" >&2
+  exit 47
+fi
+main_status=0
+case "$tracer_exit" in
+  exited-*) main_status="${tracer_exit#exited-}" ;;
+  killed-SIG*) main_status="$(signal_status "${tracer_exit#killed-SIG}")" ;;
+esac
+if [[ "$main_status" != "$tracer_status" ]]; then
+  echo "clean: refusing to certify: the tracer exited $tracer_status but the completed trace records its launch process $main_tracee_pid as $tracer_exit; the tracer did not exit cleanly" >&2
+  exit 47
+fi
+app_status=0
+case "$app_exit" in
+  exited-0) app_status=0 ;;
+  killed-SIGTERM)
+    if [[ "$shutdown" == "sigterm" || "$shutdown" == "sigkill" ]]; then app_status=0; else app_status=143; fi
+    ;;
+  killed-SIGKILL)
+    if [[ "$shutdown" == "sigkill" ]]; then app_status=0; else app_status=137; fi
+    ;;
+  exited-*) app_status="${app_exit#exited-}" ;;
+  killed-SIG*) app_status="$(signal_status "${app_exit#killed-SIG}")" ;;
+esac
+if [[ "$app_status" != "0" ]]; then
+  echo "clean: refusing to certify: the app process $app_pid_seen ended $app_exit (status $app_exit_status) outside the run's $shutdown shutdown; the app did not finish cleanly" >&2
+  exit 50
+fi
+
 app_user="$(as_app id -un)"
-echo "clean: converted 3 fixtures to JPEGs in ${conversion_s}s after $sends ctrl+Return send(s); app shutdown: $shutdown after ${shutdown_s}s; strace: $strace_stop after ${strace_wait_s}s (strace wait status $app_status)"
+echo "clean: converted 3 fixtures to JPEGs in ${conversion_s}s after $sends ctrl+Return send(s); app shutdown: $shutdown after ${shutdown_s}s (app process $app_pid_seen $app_exit); tracer: $strace_stop after ${strace_wait_s}s, status $tracer_status = launch process $main_tracee_pid $tracer_exit; trace: $trace_files files, $trace_unterminated without a termination marker"
 
 echo "clean: HIC-EVIDENCE-BEGIN"
 echo "run_nonce=$HIC_RUN_NONCE"
@@ -592,17 +746,26 @@ echo "sources=$sources"
 echo "alive=$alive"
 echo "shutdown=$shutdown"
 echo "shutdown_s=$shutdown_s"
+echo "app_pid=$app_pid_seen"
+echo "app_exit=$app_exit"
+echo "app_exit_status=$app_exit_status"
+echo "app_status=$app_status"
+echo "app_trace_execve=$app_trace_execve"
+echo "main_tracee_pid=$main_tracee_pid"
 echo "strace_stop=$strace_stop"
 echo "strace_wait_s=$strace_wait_s"
 echo "strace_pid=$launch_strace_pid"
-echo "app_status=$app_status"
+echo "tracer_status=$tracer_status"
+echo "tracer_exit=$tracer_exit"
 echo "evidence_dir=$evidence"
 echo "evidence_dir_mode=$evidence_dir_mode"
 echo "evidence_probe=$evidence_probe"
-echo "trace_path=$trace"
-echo "trace_sha256=$trace_sha256"
-echo "trace_size=$trace_size"
+echo "trace_dir=$trace_dir"
+echo "trace_files=$trace_files"
+echo "trace_bytes=$trace_bytes"
 echo "trace_lines=$trace_lines"
+echo "trace_unterminated=$trace_unterminated"
+echo "trace_manifest_sha256=$trace_manifest_sha256"
 echo "trace_owner=$trace_owner"
 echo "trace_mode=$trace_mode"
 echo "strace_err_sha256=$strace_err_sha256"
@@ -643,7 +806,14 @@ run_status=0
   2> "$tmp/container.stderr" | tee "$tmp/container.stdout" || run_status=$?
 
 if (( run_status != 0 )); then
-  echo "clean-run: the container exited $run_status without a certifiable run" >&2
+  case "$run_status" in
+    46) echo "clean-run: tracer-stopped: the container stopped the tracer after the app stopped, so the capture cannot certify the app's whole lifetime" >&2 ;;
+    47) echo "clean-run: tracer-incomplete: the container could not account for the tracer's exit from the completed trace" >&2 ;;
+    48) echo "clean-run: trace-truncated: the container's per-process trace files did not all end with an exit marker" >&2 ;;
+    49) echo "clean-run: app-not-traced: the capture did not cover the app's whole lifetime" >&2 ;;
+    50) echo "clean-run: app-exit-unexpected: the app did not finish under the run's shutdown" >&2 ;;
+    *) echo "clean-run: the container exited $run_status without a certifiable run" >&2 ;;
+  esac
   sed 's/^/container: /' "$tmp/container.stderr" >&2 || true
   exit "$run_status"
 fi
@@ -667,9 +837,11 @@ required_fields=(
   run_nonce container_uid app_user app_uid fusermount3 interface probe
   inject window_title window_id window_wait_s focus_method sends conversion_s
   outputs output1 output2 output3 sources alive shutdown shutdown_s
-  strace_stop strace_wait_s strace_pid app_status evidence_dir evidence_dir_mode
-  evidence_probe trace_path trace_sha256 trace_size trace_lines trace_owner
-  trace_mode strace_err_sha256 strace_err_size
+  app_pid app_exit app_exit_status app_status app_trace_execve main_tracee_pid
+  strace_stop strace_wait_s strace_pid tracer_status tracer_exit evidence_dir
+  evidence_dir_mode evidence_probe trace_dir trace_files trace_bytes trace_lines
+  trace_unterminated trace_manifest_sha256 trace_owner trace_mode
+  strace_err_sha256 strace_err_size
 )
 for field in "${required_fields[@]}"; do
   if ! printf '%s\n' "$evidence_block" | grep -q "^$field="; then
@@ -703,17 +875,26 @@ sources="$(result_value sources)"
 alive="$(result_value alive)"
 shutdown_state="$(result_value shutdown)"
 shutdown_s="$(result_value shutdown_s)"
+app_pid="$(result_value app_pid)"
+app_exit="$(result_value app_exit)"
+app_exit_status="$(result_value app_exit_status)"
+app_status="$(result_value app_status)"
+app_trace_execve="$(result_value app_trace_execve)"
+main_tracee_pid="$(result_value main_tracee_pid)"
 strace_stop="$(result_value strace_stop)"
 strace_wait_s="$(result_value strace_wait_s)"
 strace_pid="$(result_value strace_pid)"
-app_status="$(result_value app_status)"
+tracer_status="$(result_value tracer_status)"
+tracer_exit="$(result_value tracer_exit)"
 evidence_dir="$(result_value evidence_dir)"
 evidence_dir_mode="$(result_value evidence_dir_mode)"
 evidence_probe="$(result_value evidence_probe)"
-trace_path="$(result_value trace_path)"
-trace_sha256="$(result_value trace_sha256)"
-trace_size="$(result_value trace_size)"
+trace_dir="$(result_value trace_dir)"
+trace_files="$(result_value trace_files)"
+trace_bytes="$(result_value trace_bytes)"
 trace_lines_reported="$(result_value trace_lines)"
+trace_unterminated_reported="$(result_value trace_unterminated)"
+trace_manifest_reported="$(result_value trace_manifest_sha256)"
 trace_owner="$(result_value trace_owner)"
 trace_mode="$(result_value trace_mode)"
 strace_err_sha256="$(result_value strace_err_sha256)"
@@ -737,32 +918,116 @@ case "$strace_stop" in
   exited | sigterm | sigkill) ;;
   *) die "clean-run: the container reported an unknown strace stop state: ${strace_stop:-none}" ;;
 esac
+for numeric_field in app_pid main_tracee_pid strace_pid tracer_status app_status app_exit_status trace_files trace_bytes trace_lines trace_unterminated; do
+  value="$(result_value "$numeric_field")"
+  [[ "$value" =~ ^[0-9]+$ ]] || die "clean-run: the container reported $numeric_field=${value:-none}, not a number; refusing evidence the host cannot interpret"
+done
+[[ "$strace_stop" == "exited" ]] || reject 46 "clean-run: tracer-stopped: the run had to stop the tracer ($strace_stop) after the app stopped; a capture the run had to kill cannot certify the app's whole lifetime"
 [[ "$evidence_probe" == "blocked" ]] || die "clean-run: the container did not prove the audited uid cannot write the evidence directory (evidence_probe=${evidence_probe:-none})"
 [[ "$evidence_dir_mode" == "700" ]] || die "clean-run: the evidence directory is mode ${evidence_dir_mode:-none}, not 700"
 [[ "$trace_owner" == "0:0" ]] || die "clean-run: the trace is owned ${trace_owner:-none}, not root; the audited uid could have written it"
 [[ "$trace_mode" == "600" ]] || die "clean-run: the trace is mode ${trace_mode:-none}, not 600"
 [[ "$evidence_dir" == "/run/hic-evidence" ]] || die "clean-run: the evidence directory is ${evidence_dir:-none}, not /run/hic-evidence"
-[[ "$trace_path" == "$evidence_dir/hic-network.trace" ]] || die "clean-run: the trace path is ${trace_path:-none}, not in the root-owned evidence directory $evidence_dir"
+[[ "$trace_dir" == "$evidence_dir/trace" ]] || die "clean-run: the trace directory is ${trace_dir:-none}, not in the root-owned evidence directory $evidence_dir"
 
-trace_file="$tmp/hic-network.trace"
-"$engine" cp "$container_name:$trace_path" "$trace_file" >/dev/null 2>&1 \
-  || die "clean-run: could not copy the trace out of the container at $trace_path"
-[[ -f "$trace_file" && ! -L "$trace_file" ]] || die "clean-run: the copied trace is not a regular file: $trace_file"
+trace_host_dir="$tmp/trace"
+mkdir -p "$trace_host_dir"
+"$engine" cp "$container_name:$trace_dir/." "$trace_host_dir/" >/dev/null 2>&1 \
+  || die "clean-run: could not copy the trace set out of the container at $trace_dir"
 strace_err_file="$tmp/hic-network.stderr"
 "$engine" cp "$container_name:$evidence_dir/hic-network.stderr" "$strace_err_file" >/dev/null 2>&1 \
   || die "clean-run: could not copy the trace stderr out of the container"
 
+unexpected="$(find "$trace_host_dir" -mindepth 1 -maxdepth 1 ! -type f -print -quit)"
+[[ -z "$unexpected" ]] || die "clean-run: the copied trace set contains something that is not a regular file: $unexpected"
+host_trace_files=0
+for f in "$trace_host_dir"/hic-network.trace.*; do
+  [[ -f "$f" ]] || continue
+  host_trace_files=$((host_trace_files + 1))
+done
+[[ "$host_trace_files" -eq "$trace_files" ]] || die "clean-run: the copied trace set has $host_trace_files per-process files, but the root-side report names $trace_files; the evidence cannot be attributed to this run"
+
 if [[ "${HIC_FORGERY_CONTROL:-0}" == "1" ]]; then
-  cp -- scripts/appimage/tests/trace-clean.txt "$trace_file" || die "clean-run: forgery control could not replace the copied trace"
-  echo "clean-run: forgery control: replaced $trace_file with a forged clean trace; the provenance check must refuse it" >&2
+  rm -f -- "$trace_host_dir"/hic-network.trace.*
+  cp -- scripts/appimage/tests/trace-clean.txt "$trace_host_dir/hic-network.trace.1" || die "clean-run: forgery control could not replace the copied trace set"
+  echo "clean-run: forgery control: replaced the copied trace set with a forged clean trace; the provenance check must refuse it" >&2
 fi
 
-host_trace_sha="$(sha256sum -- "$trace_file" | awk '{ print $1 }')"
-host_trace_size="$(stat -c %s -- "$trace_file")"
-host_trace_lines="$(wc -l < "$trace_file" | tr -d ' ')"
-[[ "$host_trace_sha" == "$trace_sha256" ]] || die "clean-run: refusing the trace: its SHA-256 on the host ($host_trace_sha) does not match the root-side hash the container reported ($trace_sha256); the evidence cannot be attributed to this run"
-[[ "$host_trace_size" == "$trace_size" ]] || die "clean-run: refusing the trace: its size on the host ($host_trace_size) does not match the root-side report ($trace_size)"
-[[ "$host_trace_lines" == "$trace_lines_reported" ]] || die "clean-run: refusing the trace: its line count on the host ($host_trace_lines) does not match the root-side report ($trace_lines_reported)"
+host_manifest="$(cd "$trace_host_dir" && for f in hic-network.trace.*; do
+  printf '%s %s %s\n' "$f" "$(stat -c %s -- "$f")" "$(sha256sum -- "$f" | awk '{ print $1 }')"
+done | LC_ALL=C sort | sha256sum | awk '{ print $1 }')"
+[[ "$host_manifest" == "$trace_manifest_reported" ]] || die "clean-run: refusing the trace: its manifest on the host ($host_manifest) does not match the root-side manifest the container reported ($trace_manifest_reported); the evidence cannot be attributed to this run"
+
+if [[ "${HIC_TRUNCATE_CONTROL:-0}" == "1" ]]; then
+  truncated="$trace_host_dir/hic-network.trace.$app_pid"
+  [[ -f "$truncated" ]] || die "clean-run: truncation control could not find the app trace file $truncated"
+  sed -i '$d' -- "$truncated" || die "clean-run: truncation control could not drop the final record"
+  echo "clean-run: truncation control: dropped the final record from $truncated after the provenance check; the completeness check must refuse it" >&2
+fi
+
+terminal_marker() {
+  awk 'NF { last = $0 } END { print last }' "$1"
+}
+
+is_terminal_marker() {
+  [[ "$1" =~ ^\+\+\+\ (exited\ with\ [0-9]+|killed\ by\ SIG[A-Z0-9]+)(\ \(core\ dumped\))?\ \+\+\+$ ]]
+}
+
+host_unterminated=0
+for f in "$trace_host_dir"/hic-network.trace.*; do
+  [[ -f "$f" ]] || continue
+  marker="$(terminal_marker "$f")"
+  if ! is_terminal_marker "$marker"; then
+    host_unterminated=$((host_unterminated + 1))
+    printf 'clean-run:   %s: last record is not a termination marker: %.100s\n' "$(basename -- "$f")" "$marker" >&2
+  fi
+done
+[[ "$host_unterminated" -eq 0 ]] || reject 48 "clean-run: trace-truncated: $host_unterminated of $host_trace_files per-process trace files end without an exit marker; the capture was cut short, so it cannot certify the app's whole lifetime"
+
+app_trace="$trace_host_dir/hic-network.trace.$app_pid"
+main_trace="$trace_host_dir/hic-network.trace.$main_tracee_pid"
+[[ -f "$app_trace" ]] || reject 49 "clean-run: app-not-traced: no trace file for the app process $app_pid; the capture did not cover the app"
+[[ -f "$main_trace" ]] || reject 47 "clean-run: tracer-incomplete: no trace file for the launch process $main_tracee_pid; the capture did not start with the launch"
+app_marker="$(terminal_marker "$app_trace")"
+main_marker="$(terminal_marker "$main_trace")"
+case "$app_marker" in
+  "+++ exited with 0 +++" | "+++ killed by SIGTERM +++" | "+++ killed by SIGKILL +++") ;;
+  *) reject 50 "clean-run: app-exit-unexpected: the app process $app_pid ended \"$app_marker\", not under the run's $shutdown_state shutdown" ;;
+esac
+[[ "$app_marker" == *"$(printf '%s' "$app_exit" | sed 's/^exited-/exited with /; s/^killed-SIG/killed by SIG/')"* ]] \
+  || reject 49 "clean-run: app-exit-mismatch: the app process $app_pid ended \"$app_marker\" on the host but the container reported $app_exit"
+[[ "$app_trace_execve" == "yes" ]] || reject 49 "clean-run: app-not-traced: the app trace file does not contain the app binary's execve; the capture did not cover the app"
+
+expected_tracer_status=0
+case "$main_marker" in
+  "+++ exited with "*) expected_tracer_status="${main_marker#+++ exited with }"; expected_tracer_status="${expected_tracer_status% +++}" ;;
+  "+++ killed by SIGTERM +++") expected_tracer_status=143 ;;
+  "+++ killed by SIGKILL +++") expected_tracer_status=137 ;;
+  *) reject 47 "clean-run: tracer-incomplete: the launch process $main_tracee_pid ended \"$main_marker\", not a clean exit" ;;
+esac
+[[ "$expected_tracer_status" == "$tracer_status" ]] \
+  || reject 47 "clean-run: tracer-status-mismatch: the run waited on the tracer and got $tracer_status, but the completed trace records the launch process $main_tracee_pid as \"$main_marker\"; the tracer did not exit cleanly"
+case "$tracer_exit" in
+  exited-*) ;;
+  *) reject 47 "clean-run: tracer-status-unexpected: the container reported the launch process exit as $tracer_exit, which is not a normal exit" ;;
+esac
+[[ "$app_status" == "0" ]] || reject 50 "clean-run: app-status-unexpected: the container reported app_status $app_status (app $app_exit, status $app_exit_status); the app did not finish cleanly"
+[[ "$trace_unterminated_reported" == "0" ]] || reject 48 "clean-run: trace-truncated: the container reported $trace_unterminated_reported unterminated trace files"
+
+trace_file="$tmp/hic-network.trace"
+: > "$trace_file"
+trace_lines=0
+for pid in $(for f in "$trace_host_dir"/hic-network.trace.*; do basename -- "$f"; done | sed 's/.*\.//' | sort -n); do
+  cat -- "$trace_host_dir/hic-network.trace.$pid" >> "$trace_file"
+  trace_lines=$((trace_lines + $(wc -l < "$trace_host_dir/hic-network.trace.$pid" | tr -d ' ')))
+done
+[[ "$trace_lines" == "$trace_lines_reported" ]] || die "clean-run: refusing the trace: its line count on the host ($trace_lines) does not match the root-side report ($trace_lines_reported)"
+host_trace_bytes=0
+for f in "$trace_host_dir"/hic-network.trace.*; do
+  [[ -f "$f" ]] || continue
+  host_trace_bytes=$((host_trace_bytes + $(stat -c %s -- "$f")))
+done
+[[ "$host_trace_bytes" == "$trace_bytes" ]] || die "clean-run: refusing the trace: its size on the host ($host_trace_bytes) does not match the root-side report ($trace_bytes)"
 host_strace_err_sha="$(sha256sum -- "$strace_err_file" | awk '{ print $1 }')"
 host_strace_err_size="$(stat -c %s -- "$strace_err_file")"
 [[ "$host_strace_err_sha" == "$strace_err_sha256" ]] || die "clean-run: refusing the trace diagnostics: their SHA-256 on the host ($host_strace_err_sha) does not match the root-side report ($strace_err_sha256)"
@@ -785,12 +1050,11 @@ fi
 audit_status=0
 audit_output="$(scripts/appimage/network-audit.sh "$trace_file" 2>&1)" || audit_status=$?
 audit_line="$(printf '%s\n' "$audit_output" | head -n 1)"
-trace_sha="$host_trace_sha"
-trace_lines="$host_trace_lines"
 trace_copy=""
 if [[ -n "${HIC_TRACE_COPY-}" ]]; then
   trace_copy="$(realpath -m -- "$HIC_TRACE_COPY")"
-  cp -- "$trace_file" "$trace_copy" || die "clean-run: could not copy the trace to $trace_copy"
+  mkdir -p -- "$trace_copy" || die "clean-run: could not create the trace copy directory $trace_copy"
+  cp -a -- "$trace_host_dir"/. "$trace_copy"/ || die "clean-run: could not copy the trace set to $trace_copy"
 fi
 
 echo
@@ -819,12 +1083,13 @@ echo "  $output2"
 echo "  $output3"
 echo "sources unchanged"
 echo "alive: $alive (after the output and source checks)"
-echo "shutdown: $shutdown_summary (strace wait status $app_status)"
-echo "strace: $strace_stop after ${strace_wait_s}s (pid $strace_pid)"
+echo "shutdown: $shutdown_summary; app process $app_pid ended $app_exit (status $app_exit_status)"
+echo "app: $app_exit during this run's $shutdown_state shutdown; capture complete; app_status $app_status"
+echo "tracer: $strace_stop after ${strace_wait_s}s (pid $strace_pid); status $tracer_status = launch process $main_tracee_pid exit $tracer_exit"
 echo "evidence: $evidence_dir (root-owned mode $evidence_dir_mode; uid $user_uid cannot write it: $evidence_probe)"
-echo "trace: $trace_file (copied from the container after exit)"
-echo "trace owner: $trace_owner mode $trace_mode"
-echo "trace sha256: $trace_sha (matches the root-side report)"
+echo "trace: $trace_file (concatenated from the per-process files copied after exit)"
+echo "trace set: $trace_files files in $trace_dir; $host_trace_bytes bytes; every file terminated; owner $trace_owner mode $trace_mode"
+echo "trace manifest sha256: $host_manifest (matches the root-side report)"
 echo "trace lines: $trace_lines"
 [[ -z "$trace_copy" ]] || echo "trace copy: $trace_copy"
 echo "$audit_line"
@@ -850,4 +1115,4 @@ if (( inject_network )); then
   exit 1
 fi
 
-echo "clean-run: PASS (network sealed: interface $interface, probe unreachable; window \"$window_title\" after ${window_wait_s}s; 3 JPEGs in ${conversion_s}s; sources untouched; shutdown $shutdown_summary; trace root-owned, hash-verified, audited)"
+echo "clean-run: PASS (network sealed: interface $interface, probe unreachable; window \"$window_title\" after ${window_wait_s}s; 3 JPEGs in ${conversion_s}s; sources untouched; shutdown $shutdown_summary; app_status 0 (app $app_exit, tracer status $tracer_status explained by the launch process's own exit); $trace_files root-owned trace files, every one terminated, manifest-verified, audited)"
