@@ -13,10 +13,12 @@
 //!   e.g. `src-tauri/vendor/heif-rs/Cargo.toml`) is parsed structurally and its
 //!   normal tables scanned; a build-only table such as the vendored wrapper's
 //!   `ureq` is a build-time fact and is accepted.
-//! - Rust source: every file reachable from the crate roots `src/lib.rs`,
-//!   `src/main.rs` and `build.rs` through `mod`, `#[path]` and `include!` is
-//!   scanned, so a `build.rs` child module and a `#[path]` sibling module are
-//!   covered.
+//! - Rust source: each crate is parsed into an AST and walked, so every file
+//!   reachable from the crate roots `src/lib.rs`, `src/main.rs` and `build.rs`
+//!   through `mod` (inline or file-backed), `#[path]` and a literal `include!`
+//!   is scanned, wherever the declaration sits. `mod`/`include!` text produced
+//!   only by macro expansion is outside a static parse and is not seen. A file
+//!   that cannot be parsed fails the gate rather than being skipped.
 //! - Frontend: the TypeScript sources under `src/` are scanned for fetch,
 //!   WebSocket, XHR, beacon and EventSource shapes.
 //!
@@ -35,9 +37,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::LazyLock;
 
-use regex::Regex;
+use syn::ext::IdentExt;
+use syn::visit::Visit;
 use toml::Value;
 use walkdir::WalkDir;
 
@@ -627,127 +629,150 @@ fn path_package_manifests(metadata_json: &str) -> Result<Vec<String>, Vec<String
 // Source walk
 // ---------------------------------------------------------------------------
 
-/// A `#[path = "…"]` attribute, in either the plain or raw-string form.
-static PATH_ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r##"#\[\s*path\s*=\s*(?:r#*"([^"]*)"#*|"([^"]*)")\s*\]"##)
-        .expect("the path attribute regex is valid")
-});
-
-/// A `mod name;` declaration at the start of a line, preceded by any run of
-/// attributes and an optional visibility. The whole declaration is matched so a
-/// `#[path = "…"] mod name;` on one line is indivisible, and an attribute on the
-/// preceding line is part of the same declaration.
-static MOD_DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r#"(?ms)^[ \t]*(?P<attrs>(?:#\[[^\]]*\]\s*)*)(?:pub(?:\s*\([^)]*\))?\s+)?\bmod\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*;"#,
-    )
-    .expect("the module declaration regex is valid")
-});
-
-/// An `include!("…")` call, tolerating whitespace between `include!` and `(` and
-/// inside the parentheses. A macro-computed path has no string literal and is
-/// not matched, because it is not in the committed tree.
-static INCLUDE_TARGET: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r##"\binclude\s*!\s*\(\s*(?:r#*"([^"]*)"#*|"([^"]*)")\s*\)"##)
-        .expect("the include target regex is valid")
-});
-
-/// `(path attribute, module name)` for every `mod name;` declaration.
-fn module_declarations(text: &str) -> Vec<(Option<String>, String)> {
-    MOD_DECLARATION
-        .captures_iter(text)
-        .map(|declaration| {
-            let name = declaration
-                .name("name")
-                .expect("a module declaration captures its name")
-                .as_str()
-                .to_owned();
-            let path = declaration
-                .name("attrs")
-                .and_then(|attrs| PATH_ATTRIBUTE.captures(attrs.as_str()))
-                .map(|attribute| {
-                    attribute
-                        .get(1)
-                        .or_else(|| attribute.get(2))
-                        .expect("a path attribute captures its literal")
-                        .as_str()
-                        .to_owned()
-                });
-            (path, name)
-        })
-        .collect()
+/// The literal in a `#[path = "…"]` attribute. `syn` hands the attribute back
+/// as a structured name/value pair, so neither quote style nor spacing can hide
+/// it.
+fn path_attribute(attributes: &[syn::Attribute]) -> Option<String> {
+    attributes.iter().find_map(|attribute| {
+        if !attribute.path().is_ident("path") {
+            return None;
+        }
+        let syn::Meta::NameValue(named) = &attribute.meta else {
+            return None;
+        };
+        let syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(literal),
+            ..
+        }) = &named.value
+        else {
+            return None;
+        };
+        Some(literal.value())
+    })
 }
 
-/// The literal paths in `include!("…")`.
-fn include_targets(text: &str) -> Vec<String> {
-    INCLUDE_TARGET
-        .captures_iter(text)
-        .map(|target| {
-            target
-                .get(1)
-                .or_else(|| target.get(2))
-                .expect("an include target captures its literal")
-                .as_str()
-                .to_owned()
-        })
-        .collect()
-}
-
-fn collect_rust_modules(file: &Path, seen: &mut BTreeMap<PathBuf, String>) {
-    let Ok(canonical) = file.canonicalize() else {
-        return;
-    };
-    if seen.contains_key(&canonical) {
-        return;
-    }
-    let Ok(text) = std::fs::read_to_string(&canonical) else {
-        return;
-    };
-    seen.insert(canonical.clone(), text.clone());
-
-    let directory = canonical.parent().unwrap_or(Path::new("."));
-    let stem = canonical
+/// The directory rustc searches for the child modules of the module loaded from
+/// `file`: beside a crate root (`lib.rs`, `main.rs`, `build.rs`) or a `mod.rs`,
+/// and under a directory named after the stem for any other `foo.rs`.
+fn module_directory(file: &Path) -> PathBuf {
+    let directory = file.parent().unwrap_or(Path::new("."));
+    let stem = file
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or("");
-    // `lib.rs`, `main.rs` and `build.rs` are crate roots: rustc resolves their
-    // child modules in the root file's parent directory, not in a `build/`
-    // directory named after the stem. `mod.rs` is a module file whose children
-    // also live beside it; any other `foo.rs` owns a `foo/` directory.
-    let children_beside = matches!(stem, "lib" | "main" | "build") || stem == "mod";
-    let module_directory = if children_beside {
+    if matches!(stem, "lib" | "main" | "build" | "mod") {
         directory.to_path_buf()
     } else {
         directory.join(stem)
-    };
-
-    for (path_attribute, name) in module_declarations(&text) {
-        let candidates: Vec<PathBuf> = match path_attribute {
-            Some(path) => vec![directory.join(path)],
-            None => vec![
-                module_directory.join(format!("{name}.rs")),
-                module_directory.join(&name).join("mod.rs"),
-            ],
-        };
-        if let Some(found) = candidates.iter().find(|candidate| candidate.is_file()) {
-            collect_rust_modules(found, seen);
-        }
-    }
-
-    for target in include_targets(&text) {
-        let candidate = directory.join(&target);
-        if candidate.is_file() {
-            collect_rust_modules(&candidate, seen);
-        }
     }
 }
 
-/// Every Rust source reachable from the crate roots, keyed by repo-relative path.
-fn rust_sources(root: &Path) -> Vec<(String, String)> {
+/// One parsed source file's module declarations and `include!` calls, resolved
+/// against that file's position. Inline modules push their directory segment, so
+/// `mod outer { mod inner; }` in `lib.rs` reaches `outer/inner.rs`, the way rustc
+/// resolves it.
+struct ModuleCollector<'a> {
+    walk: &'a mut SourceWalk,
+    file_directory: PathBuf,
+    module_directory: PathBuf,
+    path_base: PathBuf,
+}
+
+impl<'ast> Visit<'ast> for ModuleCollector<'_> {
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        let name = item.ident.unraw().to_string();
+        if let Some((_, items)) = &item.content {
+            let outer_module_directory = self.module_directory.clone();
+            let outer_path_base = self.path_base.clone();
+            self.module_directory = outer_module_directory.join(&name);
+            self.path_base = self.module_directory.clone();
+            for child in items {
+                self.visit_item(child);
+            }
+            self.module_directory = outer_module_directory;
+            self.path_base = outer_path_base;
+            return;
+        }
+
+        let candidates: Vec<PathBuf> = match path_attribute(&item.attrs) {
+            Some(path) => vec![self.path_base.join(path)],
+            None => vec![
+                self.module_directory.join(format!("{name}.rs")),
+                self.module_directory.join(&name).join("mod.rs"),
+            ],
+        };
+        if let Some(found) = candidates.iter().find(|candidate| candidate.is_file()) {
+            self.walk.visit_file(found);
+        }
+    }
+
+    fn visit_macro(&mut self, invocation: &'ast syn::Macro) {
+        if invocation.path.is_ident("include") {
+            if let Ok(literal) = syn::parse2::<syn::LitStr>(invocation.tokens.clone()) {
+                let candidate = self.file_directory.join(literal.value());
+                if candidate.is_file() {
+                    self.walk.visit_file(&candidate);
+                }
+            }
+        }
+        syn::visit::visit_macro(self, invocation);
+    }
+}
+
+/// Every Rust source reachable from the crate roots, parsed rather than
+/// pattern-matched. A file that cannot be read or parsed is recorded as a
+/// failure: source we cannot prove clean is source we cannot certify.
+#[derive(Default)]
+struct SourceWalk {
+    seen: BTreeMap<PathBuf, String>,
+    failures: Vec<(PathBuf, String)>,
+}
+
+impl SourceWalk {
+    fn visit_file(&mut self, file: &Path) {
+        let Ok(canonical) = file.canonicalize() else {
+            return;
+        };
+        if self.seen.contains_key(&canonical) {
+            return;
+        }
+        let text = match std::fs::read_to_string(&canonical) {
+            Ok(text) => text,
+            Err(err) => {
+                self.failures
+                    .push((canonical, format!("could not be read ({err})")));
+                return;
+            }
+        };
+        self.seen.insert(canonical.clone(), text.clone());
+        let parsed = match syn::parse_file(&text) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                self.failures
+                    .push((canonical, format!("could not be parsed as Rust ({err})")));
+                return;
+            }
+        };
+
+        let file_directory = canonical.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let child_directory = module_directory(&canonical);
+        let mut collector = ModuleCollector {
+            walk: self,
+            file_directory: file_directory.clone(),
+            module_directory: child_directory,
+            path_base: file_directory,
+        };
+        collector.visit_file(&parsed);
+    }
+}
+
+/// Every Rust source reachable from the crate roots, keyed by repo-relative path,
+/// plus a violation for each file the walk could not prove clean.
+fn rust_sources(root: &Path) -> (Vec<(String, String)>, Vec<String>) {
     let Ok(root) = root.canonicalize() else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
-    let mut seen: BTreeMap<PathBuf, String> = BTreeMap::new();
+    let mut walk = SourceWalk::default();
     for entry in [
         "src-tauri/build.rs",
         "src-tauri/src/main.rs",
@@ -755,19 +780,39 @@ fn rust_sources(root: &Path) -> Vec<(String, String)> {
     ] {
         let path = root.join(entry);
         if path.is_file() {
-            collect_rust_modules(&path, &mut seen);
+            walk.visit_file(&path);
         }
     }
-    seen.into_iter()
-        .map(|(path, text)| {
-            let relative = path
-                .strip_prefix(&root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            (relative, text)
-        })
-        .collect()
+
+    let relative = |path: &Path| {
+        path.strip_prefix(&root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/")
+    };
+    let failures = walk
+        .failures
+        .into_iter()
+        .map(|(path, reason)| format!("{}: {reason}; failing closed", relative(&path)))
+        .collect();
+    let files = walk
+        .seen
+        .into_iter()
+        .map(|(path, text)| (relative(&path), text))
+        .collect();
+    (files, failures)
+}
+
+/// Walks `root` and scans every file the walk reaches, folding in the walk's own
+/// fail-closed violations.
+fn scan_root(root: &Path) -> Vec<String> {
+    let (documents, mut violations) = rust_sources(root);
+    let pairs: Vec<(&str, &str)> = documents
+        .iter()
+        .map(|(path, text)| (path.as_str(), text.as_str()))
+        .collect();
+    violations.extend(scan_tree(&pairs));
+    violations
 }
 
 /// Every file under `relative_root` with one of `extensions`, sorted so the
@@ -796,7 +841,7 @@ fn source_files(relative_root: &str, extensions: &[&str]) -> Vec<PathBuf> {
 #[test]
 fn the_committed_tree_scans_clean() {
     let root = repo_root();
-    let mut documents = rust_sources(&root);
+    let (mut documents, mut violations) = rust_sources(&root);
     for path in source_files("src", &["ts", "tsx"]) {
         let relative = path
             .strip_prefix(&root)
@@ -818,7 +863,7 @@ fn the_committed_tree_scans_clean() {
 
     let manifest = read_repo_file(MANIFEST);
     let workspace = workspace_manifest_text();
-    let mut violations = scan_tree(&pairs);
+    violations.extend(scan_tree(&pairs));
     violations.extend(scan_manifest_with_workspace(
         MANIFEST,
         &manifest,
@@ -1133,6 +1178,7 @@ fn an_unreadable_dependency_graph_fails_closed() {
 #[test]
 fn the_source_walk_reaches_build_scripts_and_path_modules() {
     let paths: Vec<String> = rust_sources(&repo_root())
+        .0
         .into_iter()
         .map(|(path, _)| path)
         .collect();
@@ -1178,12 +1224,7 @@ fn a_path_module_in_a_sibling_directory_is_scanned() {
     )
     .expect("egress.rs");
 
-    let documents = rust_sources(root);
-    let pairs: Vec<(&str, &str)> = documents
-        .iter()
-        .map(|(path, text)| (path.as_str(), text.as_str()))
-        .collect();
-    let violations = scan_tree(&pairs);
+    let violations = scan_root(root);
     assert!(
         violations
             .iter()
@@ -1208,12 +1249,7 @@ fn an_included_source_is_scanned() {
     )
     .expect("egress.rs");
 
-    let documents = rust_sources(root);
-    let pairs: Vec<(&str, &str)> = documents
-        .iter()
-        .map(|(path, text)| (path.as_str(), text.as_str()))
-        .collect();
-    let violations = scan_tree(&pairs);
+    let violations = scan_root(root);
     assert!(
         violations
             .iter()
@@ -1308,12 +1344,7 @@ fn a_build_script_child_module_is_scanned() {
         };
         std::fs::write(&path, "use std::net::TcpStream;\n").expect("egress module");
 
-        let documents = rust_sources(root);
-        let pairs: Vec<(&str, &str)> = documents
-            .iter()
-            .map(|(path, text)| (path.as_str(), text.as_str()))
-            .collect();
-        let violations = scan_tree(&pairs);
+        let violations = scan_root(root);
         assert!(
             violations
                 .iter()
@@ -1342,12 +1373,7 @@ fn a_nested_module_keeps_the_directory_rule() {
         )
         .expect("bar.rs");
 
-        let documents = rust_sources(root);
-        let pairs: Vec<(&str, &str)> = documents
-            .iter()
-            .map(|(path, text)| (path.as_str(), text.as_str()))
-            .collect();
-        let violations = scan_tree(&pairs);
+        let violations = scan_root(root);
         assert!(
             violations.iter().any(
                 |line| line.contains("src-tauri/src/foo/bar.rs") && line.contains("std::net::")
@@ -1407,12 +1433,7 @@ fn a_path_attribute_on_the_same_line_is_scanned() {
     )
     .expect("egress.rs");
 
-    let documents = rust_sources(root);
-    let pairs: Vec<(&str, &str)> = documents
-        .iter()
-        .map(|(path, text)| (path.as_str(), text.as_str()))
-        .collect();
-    let violations = scan_tree(&pairs);
+    let violations = scan_root(root);
     assert!(
         violations.iter().any(|line| {
             line.contains("src-tauri/src/egress_same_line.rs") && line.contains("std::net::")
@@ -1437,12 +1458,7 @@ fn an_include_with_whitespace_before_the_parenthesis_is_scanned() {
     )
     .expect("egress_inc.rs");
 
-    let documents = rust_sources(root);
-    let pairs: Vec<(&str, &str)> = documents
-        .iter()
-        .map(|(path, text)| (path.as_str(), text.as_str()))
-        .collect();
-    let violations = scan_tree(&pairs);
+    let violations = scan_root(root);
     assert!(
         violations
             .iter()
@@ -1480,5 +1496,180 @@ fn a_target_inline_dependencies_table_is_rejected() {
     assert!(
         violations.iter().any(|line| line.contains("reqwest")),
         "an inline `dependencies = {{ reqwest = \"0.13\" }}` under [target.'cfg(unix)'] must be rejected by name; got {violations:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Regression: AST-walk bypasses (verifier holes, 2026-12-10)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_raw_identifier_module_is_scanned() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
+    std::fs::write(root.join("src-tauri/src/lib.rs"), "mod r#egress_raw;\n").expect("lib.rs");
+    std::fs::write(
+        root.join("src-tauri/src/egress_raw.rs"),
+        "use std::net::TcpStream;\n",
+    )
+    .expect("egress_raw.rs");
+
+    let violations = scan_root(root);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("src-tauri/src/egress_raw.rs") && line.contains("std::net::")
+        }),
+        "`mod r#egress_raw;` must reach egress_raw.rs, not stop at the raw prefix; got {violations:?}"
+    );
+}
+
+#[test]
+fn every_include_delimiter_and_literal_form_is_scanned() {
+    for (shape, declaration, target) in [
+        (
+            "braces",
+            "include! {\"egress_brace.rs\"}\n",
+            "egress_brace.rs",
+        ),
+        (
+            "brackets",
+            "include![ \"egress_bracket.rs\" ];\n",
+            "egress_bracket.rs",
+        ),
+        (
+            "parentheses",
+            "include! ( \"egress_paren.rs\" );\n",
+            "egress_paren.rs",
+        ),
+        (
+            "raw string",
+            "include!(r#\"egress_raw_str.rs\"#);\n",
+            "egress_raw_str.rs",
+        ),
+    ] {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path();
+        std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
+        std::fs::write(root.join("src-tauri/src/lib.rs"), declaration).expect("lib.rs");
+        std::fs::write(
+            root.join("src-tauri/src").join(target),
+            "use std::net::TcpStream;\n",
+        )
+        .expect("included source");
+
+        let violations = scan_root(root);
+        let expected = format!("src-tauri/src/{target}");
+        assert!(
+            violations
+                .iter()
+                .any(|line| line.contains(&expected) && line.contains("std::net::")),
+            "an `include!` written with {shape} must reach {target}; got {violations:?}"
+        );
+    }
+}
+
+#[test]
+fn a_mod_declaration_after_another_item_on_one_line_is_scanned() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
+    std::fs::write(
+        root.join("src-tauri/src/lib.rs"),
+        "use std::fmt; mod egress_tail;\n",
+    )
+    .expect("lib.rs");
+    std::fs::write(
+        root.join("src-tauri/src/egress_tail.rs"),
+        "use std::net::TcpStream;\n",
+    )
+    .expect("egress_tail.rs");
+
+    let violations = scan_root(root);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains("src-tauri/src/egress_tail.rs") && line.contains("std::net::")
+        }),
+        "a `mod` declaration sharing a line with another item must be scanned; got {violations:?}"
+    );
+}
+
+#[test]
+fn an_inline_module_child_is_scanned() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("src-tauri/src/outer")).expect("src dir");
+    std::fs::write(
+        root.join("src-tauri/src/lib.rs"),
+        "mod outer {\n    mod inner;\n}\n",
+    )
+    .expect("lib.rs");
+    std::fs::write(
+        root.join("src-tauri/src/outer/inner.rs"),
+        "use std::net::TcpStream;\n",
+    )
+    .expect("inner.rs");
+
+    let violations = scan_root(root);
+    assert!(
+        violations.iter().any(
+            |line| line.contains("src-tauri/src/outer/inner.rs") && line.contains("std::net::")
+        ),
+        "an inline module's file child must be resolved into the module directory; got {violations:?}"
+    );
+}
+
+#[test]
+fn module_text_in_comments_and_strings_is_not_scanned() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
+    std::fs::write(
+        root.join("src-tauri/src/lib.rs"),
+        r#"// mod fake_comment;
+fn inert() {
+    // include!("fake_comment_include.rs");
+    let text = "mod fake_string;";
+    let _ = text;
+}
+const SNIPPET: &str = include_str!("fake_include_str.rs");
+include!(concat!(env!("OUT_DIR"), "/fake_generated.rs"));
+"#,
+    )
+    .expect("lib.rs");
+    for fake in [
+        "fake_comment.rs",
+        "fake_comment_include.rs",
+        "fake_string.rs",
+        "fake_include_str.rs",
+        "fake_generated.rs",
+    ] {
+        std::fs::write(
+            root.join("src-tauri/src").join(fake),
+            "use std::net::TcpStream;\n",
+        )
+        .expect("decoy source");
+    }
+
+    let violations = scan_root(root);
+    assert!(
+        violations.is_empty(),
+        "module or include text in comments, string literals, `include_str!` or a macro-computed include path must not be scanned; got {violations:?}"
+    );
+}
+
+#[test]
+fn an_unparsable_rust_source_fails_closed() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
+    std::fs::write(root.join("src-tauri/src/lib.rs"), "this is not Rust {{{\n").expect("lib.rs");
+
+    let violations = scan_root(root);
+    assert!(
+        violations
+            .iter()
+            .any(|line| line.contains("src-tauri/src/lib.rs") && line.contains("failing closed")),
+        "a source that cannot be parsed must fail closed naming the path; got {violations:?}"
     );
 }

@@ -57,4 +57,5 @@ tempfile = "3.27.0"
 sha2 = "0.10"
 libc = "0.2"
 regex = "1"
+syn = { version = "2.0.119", features = ["full", "visit"] }
 toml = "0.8"
