@@ -1,14 +1,30 @@
 //! A static tripwire for network primitives in the shipped tree.
 //!
-//! Scope: this scan resolves the dependency graph with `cargo metadata
-//! --locked`, walks every Rust source reachable from the crate roots through
-//! `mod`, `#[path]` and `include!` (including `src-tauri/build.rs`), walks the
-//! TypeScript sources under `src/`, and parses every dependency table in
-//! `src-tauri/Cargo.toml` and the vendored `heif-rs` manifest. It does not read
-//! `src/index.html`, CSS `url(…)` values, or FFI calls such as `libc::socket`
-//! and `getaddrinfo` reached through a dependency. The runtime audit over the
-//! packaged artifact is authoritative; this gate is a cheap regression tripwire
-//! for the common case, not certification of the runtime claim.
+//! Boundary, stated exactly:
+//!
+//! - Dependencies: `cargo metadata --locked` is resolved and the root package's
+//!   **direct normal edges** are matched by resolved package name, so
+//!   `client = { package = "reqwest" }` cannot hide behind its alias. The graph
+//!   is deliberately not walked transitively: the baseline already links
+//!   `tauri` → `reqwest` through the framework, so a transitive rule would
+//!   either fail the committed tree or prove nothing. Separately, every
+//!   dependency table of every **path package** the graph builds from this
+//!   repository (the root crate and its vendored `[patch.crates-io]` crates,
+//!   e.g. `src-tauri/vendor/heif-rs/Cargo.toml`) is parsed structurally and its
+//!   normal tables scanned; a build-only table such as the vendored wrapper's
+//!   `ureq` is a build-time fact and is accepted.
+//! - Rust source: every file reachable from the crate roots `src/lib.rs`,
+//!   `src/main.rs` and `build.rs` through `mod`, `#[path]` and `include!` is
+//!   scanned, so a `build.rs` child module and a `#[path]` sibling module are
+//!   covered.
+//! - Frontend: the TypeScript sources under `src/` are scanned for fetch,
+//!   WebSocket, XHR, beacon and EventSource shapes.
+//!
+//! It does not read `src/index.html`, CSS `url(…)` values, or FFI calls such as
+//! `libc::socket` and `getaddrinfo` reached through a dependency. The runtime
+//! audit over the packaged artifact is authoritative; this gate is a cheap
+//! regression tripwire for the common case, not certification of the runtime
+//! claim.
 //!
 //! The scanner is a pure function over `(path, text)` pairs, so every rule is
 //! testable without touching the real files. The dependency graph is checked as
@@ -49,7 +65,7 @@ const RUST_TOKENS: [&str; 18] = [
     "tauri_plugin_updater",
 ];
 
-const FRONTEND_TOKENS: [&str; 12] = [
+const FRONTEND_TOKENS: [&str; 14] = [
     "fetch(",
     "fetch (",
     "= fetch",
@@ -57,6 +73,8 @@ const FRONTEND_TOKENS: [&str; 12] = [
     "window.fetch",
     "globalThis.fetch",
     "self.fetch",
+    "window[\"fetch\"]",
+    "(fetch)",
     "XMLHttpRequest",
     "new WebSocket",
     "new window.WebSocket",
@@ -231,29 +249,93 @@ fn declares_workspace(value: &str) -> bool {
         .contains("workspace=true")
 }
 
-/// `dependencies`, `dev-dependencies` or `build-dependencies`, possibly scoped
-/// under `target.<cfg>.` or `workspace.`. Returns the bare kind.
-fn dependency_section_kind(name: &str) -> Option<&str> {
-    let rest = name
-        .strip_prefix("target.")
-        .or_else(|| name.strip_prefix("workspace."))
-        .unwrap_or(name);
-    let scoped = rest.len() != name.len();
-    let kind = if scoped {
-        rest.rsplit_once('.').map(|(_, kind)| kind).unwrap_or(rest)
-    } else {
-        rest
-    };
-    match kind {
-        "dependencies" | "dev-dependencies" | "build-dependencies" => Some(kind),
-        _ => None,
+/// The segments of a table name, splitting on `.` outside quoted strings so
+/// `target.'cfg(unix)'.dependencies` keeps its cfg key intact.
+fn section_segments(name: &str) -> Option<Vec<String>> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for character in name.chars() {
+        match quote {
+            Some(open) => {
+                if character == open {
+                    quote = None;
+                }
+                current.push(character);
+            }
+            None => match character {
+                '"' | '\'' => {
+                    quote = Some(character);
+                    current.push(character);
+                }
+                '.' => segments.push(std::mem::take(&mut current)),
+                _ => current.push(character),
+            },
+        }
     }
+    if quote.is_some() {
+        return None;
+    }
+    segments.push(current);
+    Some(
+        segments
+            .into_iter()
+            .map(|segment| segment.trim().trim_matches(['"', '\'']).to_owned())
+            .collect(),
+    )
 }
 
-fn is_dependency_sub_table(name: &str) -> bool {
-    ["dependencies", "dev-dependencies", "build-dependencies"]
+const DEPENDENCY_KINDS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
+
+/// A recognised dependency table. `dependency` is the crate a
+/// `[dependencies.name]` sub-table declares; `None` for the plain table.
+struct DependencyTable {
+    kind: &'static str,
+    dependency: Option<String>,
+}
+
+/// Classifies a table name. `Ok(None)` is an unrelated table, `Ok(Some(..))` a
+/// dependency table this parser reads (plain, per-crate sub-table, `target.` or
+/// `workspace.` scoped), and `Err(())` a dependencies-suffixed name it cannot
+/// read, which the caller fails closed on rather than skipping.
+fn dependency_table(name: &str) -> Result<Option<DependencyTable>, ()> {
+    let Some(segments) = section_segments(name) else {
+        return if name.contains("dependencies") {
+            Err(())
+        } else {
+            Ok(None)
+        };
+    };
+    let Some(index) = segments
         .iter()
-        .any(|kind| name.starts_with(&format!("{kind}.")) || name.contains(&format!(".{kind}.")))
+        .position(|segment| DEPENDENCY_KINDS.contains(&segment.as_str()))
+    else {
+        return if segments
+            .last()
+            .is_some_and(|segment| segment.contains("dependencies"))
+        {
+            Err(())
+        } else {
+            Ok(None)
+        };
+    };
+    let kind = match segments[index].as_str() {
+        "dependencies" => "dependencies",
+        "dev-dependencies" => "dev-dependencies",
+        "build-dependencies" => "build-dependencies",
+        _ => unreachable!("the index selected a recognised kind"),
+    };
+    let scope = &segments[..index];
+    let scoped_target = scope.len() == 2 && scope[0] == "target";
+    let scoped_workspace = scope.len() == 1 && scope[0] == "workspace";
+    let rest = &segments[index + 1..];
+    if (!scope.is_empty() && !scoped_target && !scoped_workspace) || rest.len() > 1 {
+        return Err(());
+    }
+    Ok(Some(DependencyTable {
+        kind,
+        dependency: rest.first().cloned(),
+    }))
 }
 
 /// The `[workspace.dependencies]` entries, keyed by the name a member inherits.
@@ -289,12 +371,7 @@ fn scan_manifest_with_workspace(path: &str, text: &str, workspace: Option<&str>)
         .filter(|section| section.name == "dependencies")
         .count();
     match plain {
-        0 => {
-            violations.insert(format!(
-                "{path}: no [dependencies] header; the direct dependency table is missing"
-            ));
-        }
-        1 => {}
+        0 | 1 => {}
         count => {
             violations.insert(format!(
                 "{path}: duplicate [dependencies] header ({count} tables); exactly one is allowed"
@@ -304,31 +381,36 @@ fn scan_manifest_with_workspace(path: &str, text: &str, workspace: Option<&str>)
 
     let inherited = workspace.map(workspace_dependencies);
 
+    let mut normal_tables = 0usize;
     for section in &sections {
-        if is_dependency_sub_table(&section.name) {
-            violations.insert(format!(
-                "{path}: [{}] sub-table is not a plain dependency entry",
-                section.name
-            ));
-            continue;
-        }
-
-        let Some(kind) = dependency_section_kind(&section.name) else {
-            if section.name.ends_with("dependencies") {
+        let table = match dependency_table(&section.name) {
+            Ok(Some(table)) => table,
+            Ok(None) => continue,
+            Err(()) => {
                 violations.insert(format!(
                     "{path}: [{}] is a dependencies table the scanner does not understand; failing closed",
                     section.name
                 ));
+                continue;
             }
-            continue;
         };
 
-        if kind != "dependencies" {
+        if table.kind != "dependencies" {
             continue;
         }
+        normal_tables += 1;
 
-        for (key, value) in &section.entries {
-            let declared = inline_package(value).unwrap_or(key.as_str());
+        let declared_rows: Vec<(&str, &str)> = match table.dependency.as_deref() {
+            Some(name) => vec![(name, section.body.as_str())],
+            None => section
+                .entries
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect(),
+        };
+
+        for (key, value) in declared_rows {
+            let declared = inline_package(value).unwrap_or(key);
             if is_denied_package(declared) {
                 if declared == key {
                     violations.insert(format!(
@@ -371,6 +453,12 @@ fn scan_manifest_with_workspace(path: &str, text: &str, workspace: Option<&str>)
                 ));
             }
         }
+    }
+
+    if normal_tables == 0 {
+        violations.insert(format!(
+            "{path}: no [dependencies] header; the direct dependency table is missing"
+        ));
     }
 
     violations.into_iter().collect()
@@ -516,7 +604,7 @@ fn scan_dependency_graph(path: &str, metadata_json: &str) -> Vec<String> {
 /// Runs `cargo metadata --locked` against the project manifest. A failure to
 /// run or resolve is a violation, never a skip: a graph that was not read is a
 /// graph whose dependencies were never checked.
-fn dependency_graph_violations() -> Vec<String> {
+fn cargo_metadata_locked() -> Result<String, Vec<String>> {
     let manifest = repo_root().join(MANIFEST);
     let directory = manifest
         .parent()
@@ -531,15 +619,77 @@ fn dependency_graph_violations() -> Vec<String> {
         .output();
 
     match output {
-        Err(err) => vec![format!(
+        Err(err) => Err(vec![format!(
             "{MANIFEST}: could not run `{cargo} metadata --locked` ({err}); failing closed"
-        )],
-        Ok(output) if !output.status.success() => vec![format!(
+        )]),
+        Ok(output) if !output.status.success() => Err(vec![format!(
             "{MANIFEST}: `{cargo} metadata --locked` failed; failing closed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
-        )],
-        Ok(output) => scan_dependency_graph(MANIFEST, &String::from_utf8_lossy(&output.stdout)),
+        )]),
+        Ok(output) => Ok(String::from_utf8_lossy(&output.stdout).into_owned()),
     }
+}
+
+/// The manifest of every package the resolved graph builds from this repository
+/// rather than from the registry (`source` is null): the root crate and its
+/// `[patch.crates-io]` / vendored path crates. They are compiled from the
+/// committed tree, so their dependency tables are scanned the same way as the
+/// root manifest's.
+fn path_package_manifests(metadata_json: &str) -> Result<Vec<String>, Vec<String>> {
+    let document: serde_json::Value = match serde_json::from_str(metadata_json) {
+        Ok(document) => document,
+        Err(err) => {
+            return Err(vec![format!(
+                "{MANIFEST}: could not parse `cargo metadata` output: {err}; failing closed"
+            )]);
+        }
+    };
+    let Some(packages) = document
+        .pointer("/packages")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Err(vec![format!(
+            "{MANIFEST}: `cargo metadata` did not report packages; failing closed"
+        )]);
+    };
+
+    let root = repo_root();
+    let canonical_root = root.canonicalize().unwrap_or(root);
+    let mut manifests = BTreeSet::new();
+    for package in packages {
+        if package
+            .get("source")
+            .is_some_and(|source| !source.is_null())
+        {
+            continue;
+        }
+        let Some(manifest_path) = package
+            .get("manifest_path")
+            .and_then(serde_json::Value::as_str)
+        else {
+            return Err(vec![format!(
+                "{MANIFEST}: a path package has no manifest path; failing closed"
+            )]);
+        };
+        let path = Path::new(manifest_path);
+        let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        let relative = match canonical.strip_prefix(&canonical_root) {
+            Ok(relative) => relative,
+            Err(_) => {
+                return Err(vec![format!(
+                    "{manifest_path}: path package manifest is outside the repository; failing closed"
+                )]);
+            }
+        };
+        manifests.insert(relative.to_string_lossy().replace('\\', "/"));
+    }
+
+    if manifests.is_empty() {
+        return Err(vec![format!(
+            "{MANIFEST}: `cargo metadata` reported no path packages; failing closed"
+        )]);
+    }
+    Ok(manifests.into_iter().collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -622,8 +772,12 @@ fn collect_rust_modules(file: &Path, seen: &mut BTreeMap<PathBuf, String>) {
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or("");
-    let crate_root = matches!(stem, "lib" | "main" | "mod");
-    let module_directory = if crate_root {
+    // `lib.rs`, `main.rs` and `build.rs` are crate roots: rustc resolves their
+    // child modules in the root file's parent directory, not in a `build/`
+    // directory named after the stem. `mod.rs` is a module file whose children
+    // also live beside it; any other `foo.rs` owns a `foo/` directory.
+    let children_beside = matches!(stem, "lib" | "main" | "build") || stem == "mod";
+    let module_directory = if children_beside {
         directory.to_path_buf()
     } else {
         directory.join(stem)
@@ -732,7 +886,26 @@ fn the_committed_tree_scans_clean() {
         &manifest,
         workspace.as_deref(),
     ));
-    violations.extend(dependency_graph_violations());
+    match cargo_metadata_locked() {
+        Ok(metadata) => {
+            violations.extend(scan_dependency_graph(MANIFEST, &metadata));
+            match path_package_manifests(&metadata) {
+                Ok(manifests) => {
+                    for path in manifests.iter().filter(|path| *path != MANIFEST) {
+                        let text = read_repo_file(path);
+                        violations.extend(scan_manifest_with_workspace(
+                            path,
+                            &text,
+                            workspace.as_deref(),
+                        ));
+                    }
+                    println!("manifests scanned: {manifests:?}");
+                }
+                Err(more) => violations.extend(more),
+            }
+        }
+        Err(more) => violations.extend(more),
+    }
 
     assert!(
         violations.is_empty(),
@@ -892,14 +1065,24 @@ fn a_duplicate_dependencies_header_is_rejected_by_name() {
 }
 
 #[test]
-fn a_dependencies_sub_table_is_rejected_by_name() {
+fn a_dependencies_sub_table_is_scanned_not_skipped() {
     let manifest = "[dependencies.foo]\nversion = \"1\"\n";
+    let violations = scan_manifest(MANIFEST, manifest);
+    assert!(
+        violations.is_empty(),
+        "a benign `[dependencies.foo]` sub-table declares `foo` and must scan clean; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_dependencies_sub_table_naming_http_is_rejected() {
+    let manifest = "[dependencies.reqwest]\nversion = \"0.13\"\n";
     let violations = scan_manifest(MANIFEST, manifest);
     assert!(
         violations
             .iter()
-            .any(|line| line.contains("[dependencies.foo]")),
-        "a [dependencies.foo] sub-table must be rejected by name; got {violations:?}"
+            .any(|line| line.contains("[dependencies.reqwest]") && line.contains("reqwest")),
+        "a `[dependencies.reqwest]` sub-table must be rejected naming reqwest; got {violations:?}"
     );
 }
 
@@ -1111,5 +1294,148 @@ fn the_vendored_heif_declares_ureq_only_at_build_time() {
     assert!(
         !declares(&sections, "dependencies", "ureq"),
         "{VENDOR_MANIFEST} must not declare `ureq` under [dependencies]; a normal dependency would link an HTTP client into the shipped binary"
+    );
+}
+
+#[test]
+fn a_vendored_normal_dependency_is_rejected_by_path_and_name() {
+    let manifest = read_repo_file(VENDOR_MANIFEST);
+    assert!(
+        manifest.contains("[dependencies.image]"),
+        "the fixture mutation relies on the vendored manifest declaring [dependencies.image]"
+    );
+    let mutated = manifest.replace(
+        "[dependencies.image]",
+        "[dependencies.reqwest]\nversion = \"0.13\"\n\n[dependencies.image]",
+    );
+    let violations = scan_manifest(VENDOR_MANIFEST, &mutated);
+    assert!(
+        violations.iter().any(|line| {
+            line.contains(VENDOR_MANIFEST)
+                && line.contains("HTTP-capable")
+                && line.contains("reqwest")
+        }),
+        "a normal `reqwest` dependency in the vendored manifest must fail naming reqwest and the manifest path; got {violations:?}"
+    );
+}
+
+#[test]
+fn the_vendored_manifest_scans_clean_with_ureq_build_only() {
+    let violations = scan_manifest(VENDOR_MANIFEST, &read_repo_file(VENDOR_MANIFEST));
+    assert!(
+        violations.is_empty(),
+        "the committed vendored manifest must scan clean, with `ureq` accepted under build-dependencies; got {violations:?}"
+    );
+}
+
+#[test]
+fn the_committed_tree_scans_every_path_package_manifest() {
+    let metadata = cargo_metadata_locked()
+        .unwrap_or_else(|violations| panic!("cargo metadata --locked failed: {violations:?}"));
+    let manifests = path_package_manifests(&metadata).unwrap_or_else(|violations| {
+        panic!("could not list path package manifests: {violations:?}")
+    });
+    for expected in [MANIFEST, VENDOR_MANIFEST] {
+        assert!(
+            manifests.iter().any(|path| path == expected),
+            "the dependency scan must read {expected}; path packages were {manifests:?}"
+        );
+    }
+}
+
+#[test]
+fn a_build_script_child_module_is_scanned() {
+    for shape in ["sibling", "mod-rs"] {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path();
+        std::fs::create_dir_all(root.join("src-tauri")).expect("src-tauri dir");
+        std::fs::write(root.join("src-tauri/build.rs"), "mod egress;\n").expect("build.rs");
+        let (path, relative) = if shape == "sibling" {
+            (root.join("src-tauri/egress.rs"), "src-tauri/egress.rs")
+        } else {
+            std::fs::create_dir_all(root.join("src-tauri/egress")).expect("module dir");
+            (
+                root.join("src-tauri/egress/mod.rs"),
+                "src-tauri/egress/mod.rs",
+            )
+        };
+        std::fs::write(&path, "use std::net::TcpStream;\n").expect("egress module");
+
+        let documents = rust_sources(root);
+        let pairs: Vec<(&str, &str)> = documents
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect();
+        let violations = scan_tree(&pairs);
+        assert!(
+            violations
+                .iter()
+                .any(|line| line.contains(relative) && line.contains("std::net::")),
+            "a `build.rs` child module in the {shape} shape must be scanned at {relative}; got {violations:?}"
+        );
+    }
+}
+
+#[test]
+fn a_nested_module_keeps_the_directory_rule() {
+    for shape in ["foo-rs", "mod-rs"] {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path();
+        std::fs::create_dir_all(root.join("src-tauri/src/foo")).expect("source dir");
+        std::fs::write(root.join("src-tauri/src/lib.rs"), "mod foo;\n").expect("lib.rs");
+        let parent = if shape == "foo-rs" {
+            root.join("src-tauri/src/foo.rs")
+        } else {
+            root.join("src-tauri/src/foo/mod.rs")
+        };
+        std::fs::write(&parent, "mod bar;\n").expect("foo module");
+        std::fs::write(
+            root.join("src-tauri/src/foo/bar.rs"),
+            "use std::net::TcpStream;\n",
+        )
+        .expect("bar.rs");
+
+        let documents = rust_sources(root);
+        let pairs: Vec<(&str, &str)> = documents
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect();
+        let violations = scan_tree(&pairs);
+        assert!(
+            violations.iter().any(
+                |line| line.contains("src-tauri/src/foo/bar.rs") && line.contains("std::net::")
+            ),
+            "a `foo` module declared from the {shape} shape must reach foo/bar.rs; got {violations:?}"
+        );
+    }
+}
+
+#[test]
+fn a_target_scoped_sub_table_dependency_is_rejected() {
+    let manifest = "[dependencies]\nserde = \"1\"\n\n[target.'cfg(unix)'.dependencies.reqwest]\nversion = \"0.13\"\n";
+    let violations = scan_manifest(MANIFEST, manifest);
+    assert!(
+        violations.iter().any(|line| line.contains("reqwest")),
+        "a `[target.'cfg(unix)'.dependencies.reqwest]` sub-table must be rejected by name; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_bracketed_window_fetch_is_rejected() {
+    let violations = scan_tree(&[("src/api.ts", "const request = window[\"fetch\"];\n")]);
+    assert!(
+        violations
+            .iter()
+            .any(|line| line.contains("window[\"fetch\"]")),
+        "`window[\"fetch\"]` must be rejected by name; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_parenthesised_fetch_reference_is_rejected() {
+    let violations = scan_tree(&[("src/api.ts", "const request = (fetch);\n")]);
+    assert!(
+        violations.iter().any(|line| line.contains("(fetch)")),
+        "a parenthesised `(fetch)` reference must be rejected by name; got {violations:?}"
     );
 }
