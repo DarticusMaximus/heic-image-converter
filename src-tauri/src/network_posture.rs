@@ -22,10 +22,13 @@
 //!   test-only code is not treated as shipped. For each compiled target the
 //!   target's own `src_path` is read whatever its extension, and every `.rs`
 //!   file under the target's package directory is read — not just the target's
-//!   `src` subtree — with `target/`, `tests/`, `benches/`, `examples/`, `.git/`,
-//!   `node_modules/` and fixture data trees pruned. Every file is parsed with
-//!   `syn` and token-scanned as Rust, and files are deduplicated by canonical
-//!   path.
+//!   `src` subtree. Only immediate `target/`, `tests/`, `benches/`, `examples/`,
+//!   `.git/` and `node_modules/` children of the package root are pruned; a
+//!   directory with one of those names deeper in the tree is still scanned
+//!   because it may be a shipped module. A nested directory carrying its own
+//!   `Cargo.toml` is another path package and is left to that package's own
+//!   target walk. Every file is parsed with `syn` and token-scanned as Rust, and
+//!   files are deduplicated by canonical path.
 //!
 //!   A literal `include!` target is followed recursively, whatever its
 //!   extension, from the directory of the file that names it, so a generated
@@ -729,20 +732,18 @@ struct ScanTarget {
 /// skipped so test, bench and example sources are not scanned as product code.
 const SKIPPED_TARGET_KINDS: [&str; 3] = ["test", "bench", "example"];
 
-/// Directories pruned while scanning a package tree: the Cargo build directory
-/// and installed dependencies (generated/third-party), the test/bench/example
-/// trees (not shipped), and fixture data trees (not source).
-const PRUNED_SOURCE_DIRECTORIES: [&str; 10] = [
+/// Immediate children of a package root that are pruned: the Cargo build
+/// directory and installed dependencies (generated/third-party), and the
+/// test/bench/example trees (not shipped). Only names at the package root are
+/// pruned; a directory with one of these names deeper in the tree may be a
+/// shipped module and is still scanned.
+const PACKAGE_ROOT_PRUNED_DIRECTORIES: [&str; 6] = [
     "target",
     "tests",
     "benches",
     "examples",
     ".git",
     "node_modules",
-    "fixtures",
-    "fixture",
-    "testdata",
-    "test-data",
 ];
 
 fn target_is_compiled(target: &serde_json::Value) -> bool {
@@ -1108,15 +1109,22 @@ fn begins_with_string_literal(invocation: &syn::Macro) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether a directory walk should descend into an entry. The Cargo build
-/// directory and installed dependencies hold generated or third-party code, and
-/// the test/bench/example and fixture trees do not ship, so they are pruned.
+/// Whether a directory walk should skip an entry. Only immediate children of
+/// the package root are pruned by name. A nested directory that carries its own
+/// `Cargo.toml` is another path package: its own compiled targets walk it, so
+/// this walk must not duplicate (or, worse, prune into the parent) that package.
 fn pruned_directory(entry: &walkdir::DirEntry) -> bool {
-    if !entry.file_type().is_dir() {
+    if !entry.file_type().is_dir() || entry.depth() == 0 {
         return false;
     }
-    let name = entry.file_name().to_string_lossy();
-    PRUNED_SOURCE_DIRECTORIES.contains(&name.as_ref())
+    if entry.depth() == 1 {
+        let name = entry.file_name().to_string_lossy();
+        if PACKAGE_ROOT_PRUNED_DIRECTORIES.contains(&name.as_ref()) {
+            return true;
+        }
+    }
+    let nested_package = entry.path().join("Cargo.toml").is_file();
+    nested_package
 }
 
 /// The whole compiled source surface: every file found by the directory scan
@@ -1930,6 +1938,48 @@ fn an_ordinary_module_file_under_the_package_is_scanned_without_resolution() {
             line.contains("src-tauri/src/ordinary.rs") && line.contains("std::net::")
         }),
         "an ordinary `mod x;` file must be caught by the package-tree walk, not by resolving its name; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_nested_directory_named_fixtures_or_testdata_is_scanned() {
+    for name in ["fixtures", "testdata"] {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path();
+        std::fs::create_dir_all(root.join("src-tauri/src").join(name)).expect("nested dir");
+        std::fs::write(root.join("src-tauri/src/lib.rs"), format!("mod {name};\n"))
+            .expect("lib.rs");
+        std::fs::write(
+            root.join("src-tauri/src").join(name).join("mod.rs"),
+            "mod egress;\n",
+        )
+        .expect("mod.rs");
+        std::fs::write(
+            root.join("src-tauri/src").join(name).join("egress.rs"),
+            "use std::net::TcpStream;\n",
+        )
+        .expect("egress.rs");
+
+        let violations = scan_root(root);
+        let expected = format!("src-tauri/src/{name}/egress.rs");
+        assert!(
+            violations
+                .iter()
+                .any(|line| line.contains(&expected) && line.contains("std::net::")),
+            "a nested `{name}/` directory must be scanned, not pruned by name; got {violations:?}"
+        );
+    }
+}
+
+#[test]
+fn a_package_root_tests_directory_is_pruned() {
+    let violations = scan_files(&[
+        ("src-tauri/src/lib.rs", "pub fn run() {}\n"),
+        ("src-tauri/tests/egress.rs", "use std::net::TcpStream;\n"),
+    ]);
+    assert!(
+        violations.is_empty(),
+        "the package-root `tests/` tree is not shipped and must be pruned; got {violations:?}"
     );
 }
 
