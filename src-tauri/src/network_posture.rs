@@ -19,7 +19,10 @@
 //!   walk reaches through `mod` (inline or file-backed), `#[path]` (including a
 //!   `path` nested in `cfg_attr`), or a literal `include!` is read, parsed with
 //!   `syn` and token-scanned as Rust **regardless of its file extension**, so an
-//!   `#[path = "payload.inc"]` target is covered. Files are deduplicated by
+//!   `#[path = "payload.inc"]` target is covered. `include!` is recognised by
+//!   the last segment of its path, so `std::include!` and `::std::include!` are
+//!   followed too, and a `use ...::include as alias;` binding marks `alias!` the
+//!   same way (aliases are followed to a fixpoint). Files are deduplicated by
 //!   canonical path. A reached file that cannot be read or parsed, and a literal
 //!   `include!` whose target does not exist, fail the gate rather than being
 //!   skipped. Not covered: code produced by macro expansion (a `macro_rules!`
@@ -102,9 +105,10 @@ const FRONTEND_TOKENS: [&str; 14] = [
 ];
 
 /// Resolved package names that link an HTTP client or a Tauri HTTP surface into
-/// the shipped binary. Matched against the graph's package name, so a rename
-/// cannot hide the crate.
-const DENIED_PACKAGES: [&str; 18] = [
+/// the shipped binary, including the raw `http`/`h2`, WebSocket and TLS transport
+/// crates a client could be assembled from. Matched against the graph's package
+/// name, so a rename cannot hide the crate.
+const DENIED_PACKAGES: [&str; 29] = [
     "reqwest",
     "ureq",
     "ureq-proto",
@@ -121,6 +125,17 @@ const DENIED_PACKAGES: [&str; 18] = [
     "awc",
     "http-client",
     "socket2",
+    "h2",
+    "http",
+    "http-body",
+    "http-body-util",
+    "tungstenite",
+    "tokio-tungstenite",
+    "websocket",
+    "async-tungstenite",
+    "rustls",
+    "tokio-rustls",
+    "native-tls",
     "tauri-plugin-http",
     "tauri-plugin-updater",
 ];
@@ -848,6 +863,66 @@ fn module_directory(file: &Path) -> PathBuf {
     }
 }
 
+/// Every name by which the built-in `include!` macro is callable in one file: the
+/// macro's own name plus every local alias a `use` declaration binds to it.
+/// Aliases are resolved to a fixpoint, so `use std::include as inc; use inc as
+/// inc2;` marks both, and the whole file (including inline modules) contributes
+/// because over-approximating is safe: an alias that is not the built-in macro
+/// only makes the walk read its literal target and fail closed.
+fn include_macro_aliases(file: &syn::File) -> BTreeSet<String> {
+    let mut bindings: Vec<(String, String)> = Vec::new();
+    struct UseCollector<'a> {
+        bindings: &'a mut Vec<(String, String)>,
+    }
+    impl<'ast> Visit<'ast> for UseCollector<'_> {
+        fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+            collect_use_bindings(&item.tree, self.bindings);
+        }
+    }
+    UseCollector {
+        bindings: &mut bindings,
+    }
+    .visit_file(file);
+
+    let mut aliases: BTreeSet<String> = BTreeSet::from(["include".to_owned()]);
+    loop {
+        let mut changed = false;
+        for (leaf, bound) in &bindings {
+            if aliases.contains(leaf) && !aliases.contains(bound) {
+                aliases.insert(bound.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    aliases
+}
+
+/// The `(leaf, bound)` pairs a single `use` tree contributes: `use std::include;`
+/// binds `include` to `include`, `use std::include as inc;` binds `include` to
+/// `inc`, and a group such as `use std::{include as inc, fmt};` yields each arm.
+fn collect_use_bindings(tree: &syn::UseTree, bindings: &mut Vec<(String, String)>) {
+    match tree {
+        syn::UseTree::Path(path) => collect_use_bindings(&path.tree, bindings),
+        syn::UseTree::Name(name) => {
+            let ident = name.ident.unraw().to_string();
+            bindings.push((ident.clone(), ident));
+        }
+        syn::UseTree::Rename(rename) => bindings.push((
+            rename.ident.unraw().to_string(),
+            rename.rename.unraw().to_string(),
+        )),
+        syn::UseTree::Group(group) => {
+            for item in &group.items {
+                collect_use_bindings(item, bindings);
+            }
+        }
+        syn::UseTree::Glob(_) => {}
+    }
+}
+
 /// One parsed source file's module declarations and `include!` calls, resolved
 /// against that file's position. Inline modules push their directory segment, so
 /// `mod outer { mod inner; }` in `lib.rs` reaches `outer/inner.rs`, the way rustc
@@ -857,6 +932,7 @@ struct ModuleCollector<'a> {
     file_directory: PathBuf,
     module_directory: PathBuf,
     path_base: PathBuf,
+    include_aliases: BTreeSet<String>,
 }
 
 impl<'ast> Visit<'ast> for ModuleCollector<'_> {
@@ -888,7 +964,15 @@ impl<'ast> Visit<'ast> for ModuleCollector<'_> {
     }
 
     fn visit_macro(&mut self, invocation: &'ast syn::Macro) {
-        if invocation.path.is_ident("include") {
+        let called = invocation
+            .path
+            .segments
+            .last()
+            .map(|segment| segment.ident.unraw().to_string());
+        if called
+            .as_deref()
+            .is_some_and(|name| self.include_aliases.contains(name))
+        {
             if let Ok(literal) = syn::parse2::<syn::LitStr>(invocation.tokens.clone()) {
                 let candidate = self.file_directory.join(literal.value());
                 if candidate.is_file() {
@@ -978,11 +1062,13 @@ impl SourceWalk {
 
         let file_directory = canonical.parent().unwrap_or(Path::new(".")).to_path_buf();
         let child_directory = module_directory(&canonical);
+        let include_aliases = include_macro_aliases(&parsed);
         let mut collector = ModuleCollector {
             walk: self,
             file_directory: file_directory.clone(),
             module_directory: child_directory,
             path_base: file_directory,
+            include_aliases,
         };
         collector.visit_file(&parsed);
     }
@@ -2126,6 +2212,130 @@ fn the_committed_tree_walks_every_path_package_target() {
         assert!(
             roots.iter().any(|root| root.path.ends_with(expected)),
             "the walk roots must include {expected}; got {roots:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Regression: qualified include aliases and transport crates
+// (verifier holes, rescue attempt, 2026-12-10)
+// ---------------------------------------------------------------------------
+
+/// Writes a synthetic crate whose `lib.rs` is `declaration` and which contains a
+/// `target` file importing `std::net::TcpStream`, then returns the walk's
+/// violations. A followed include must name `target` and the `std::net::` token.
+fn scan_include_declaration(declaration: &str, target: &str) -> Vec<String> {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let root = directory.path();
+    std::fs::create_dir_all(root.join("src-tauri/src")).expect("src dir");
+    std::fs::write(root.join("src-tauri/src/lib.rs"), declaration).expect("lib.rs");
+    std::fs::write(
+        root.join("src-tauri/src").join(target),
+        "use std::net::TcpStream;\n",
+    )
+    .expect("included source");
+    scan_root(root)
+}
+
+#[test]
+fn a_std_qualified_include_macro_is_followed() {
+    let target = "egress_qualified_std.rs";
+    let violations =
+        scan_include_declaration("std::include!(\"egress_qualified_std.rs\");\n", target);
+    assert!(
+        violations
+            .iter()
+            .any(|line| line.contains(target) && line.contains("std::net::")),
+        "`std::include!(\"…\")` must be followed by its last path segment; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_leading_colon_qualified_include_macro_is_followed() {
+    let target = "egress_qualified_leading_colon.rs";
+    let violations = scan_include_declaration(
+        "::std::include!(\"egress_qualified_leading_colon.rs\");\n",
+        target,
+    );
+    assert!(
+        violations
+            .iter()
+            .any(|line| line.contains(target) && line.contains("std::net::")),
+        "`::std::include!(\"…\")` must be followed by its last path segment; got {violations:?}"
+    );
+}
+
+#[test]
+fn an_aliased_include_macro_is_followed() {
+    let target = "egress_alias_include.rs";
+    let violations = scan_include_declaration(
+        "use std::include as inc;\ninc!(\"egress_alias_include.rs\");\n",
+        target,
+    );
+    assert!(
+        violations
+            .iter()
+            .any(|line| line.contains(target) && line.contains("std::net::")),
+        "`use std::include as inc; inc!(\"…\")` must follow the alias; got {violations:?}"
+    );
+}
+
+#[test]
+fn an_include_alias_chain_and_group_import_are_followed() {
+    for (shape, declaration, target) in [
+        (
+            "chain",
+            "use std::include as inc;\nuse inc as inc2;\ninc2!(\"egress_alias_chain.rs\");\n",
+            "egress_alias_chain.rs",
+        ),
+        (
+            "group",
+            "use std::{include as inc, fmt};\nconst _FORMAT: fmt::Arguments = format_args!(\"x\");\ninc!(\"egress_alias_group.rs\");\n",
+            "egress_alias_group.rs",
+        ),
+    ] {
+        let violations = scan_include_declaration(declaration, target);
+        assert!(
+            violations
+                .iter()
+                .any(|line| line.contains(target) && line.contains("std::net::")),
+            "an include reached through a {shape} alias must be followed at {target}; got {violations:?}"
+        );
+    }
+}
+
+#[test]
+fn a_direct_h2_dependency_is_rejected_by_name() {
+    let manifest = "[dependencies]\nserde = \"1\"\nh2 = \"0.4\"\n";
+    let violations = scan_manifest(MANIFEST, manifest);
+    assert!(
+        violations
+            .iter()
+            .any(|line| line.contains("[dependencies]") && line.contains("h2")),
+        "a direct `h2 = \"0.4\"` dependency must be rejected by name; got {violations:?}"
+    );
+}
+
+#[test]
+fn every_transport_crate_in_the_deny_set_is_rejected() {
+    for package in [
+        "h2",
+        "http",
+        "http-body",
+        "http-body-util",
+        "tungstenite",
+        "tokio-tungstenite",
+        "websocket",
+        "async-tungstenite",
+        "rustls",
+        "tokio-rustls",
+        "native-tls",
+    ] {
+        let manifest = format!("[dependencies]\nserde = \"1\"\n{package} = \"1\"\n");
+        let violations = scan_manifest(MANIFEST, &manifest);
+        assert!(
+            violations.iter().any(|line| line.contains(package)),
+            "a direct `{package}` dependency must be rejected by name; got {violations:?}"
         );
     }
 }
