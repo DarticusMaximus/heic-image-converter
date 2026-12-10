@@ -45,7 +45,8 @@ embedded content-security policies.
   --selftest    Exercise the glibc sweep over the committed readelf captures in
                 scripts/appimage/tests/, the licence checks against the committed
                 HEAD documents and four mutations, and the policy check against a
-                dev-only file and a production-plus-dev file.
+                dev-only file, a production-plus-dev file, and a policy mutation
+                for every banned-source rule.
 EOF
 }
 
@@ -276,6 +277,84 @@ csp_count() {
   LC_ALL=C grep -aoF -- "$needle" "$binary" | wc -l | awk '{ print $1 }' || true
 }
 
+# The shell mirror of src-tauri/src/production_csp.rs's directive parse and
+# banned-source scan. The two must agree: the config test and the artifact check
+# are the same policy question asked of different bytes.
+#
+# Splits the policy on `;`, each directive at its first space, and its sources on
+# whitespace. Prints one line per violation, naming the directive and the rule;
+# prints nothing when the policy may ship. A repeated directive is a violation
+# because the Rust parse rejects it too.
+csp_violations() {
+  local policy=$1
+  local directive name sources source reason
+  local -a directives=() words=()
+  local -A seen=()
+
+  # `;` separates directives; the delimiter form keeps a line break inside a
+  # directive, as the Rust split(';') does, instead of truncating at it.
+  mapfile -d ';' -t directives <<<"$policy"
+  for directive in "${directives[@]}"; do
+    directive="${directive#"${directive%%[![:space:]]*}"}"
+    directive="${directive%"${directive##*[![:space:]]}"}"
+    [[ -n "$directive" ]] || continue
+
+    if [[ "$directive" == *" "* ]]; then
+      name="${directive%% *}"
+      sources="${directive#* }"
+    else
+      name=$directive
+      sources=""
+    fi
+
+    if [[ -n "${seen[$name]+set}" ]]; then
+      printf 'the policy repeats the `%s` directive\n' "$name"
+    fi
+    seen[$name]=1
+
+    words=()
+    while IFS= read -r source; do
+      [[ -n "$source" ]] || continue
+      words+=("$source")
+    done < <(printf '%s\n' "$sources" | tr -s '[:space:]' '\n')
+    for source in "${words[@]}"; do
+      if [[ "$name" == "connect-src" && "$source" == "http://ipc.localhost" ]]; then
+        continue
+      fi
+      if [[ "$source" == *localhost* ]]; then
+        reason="the development host \`$source\`"
+      elif [[ "$source" == *127.0.0.1* || "$source" == *::1* ]]; then
+        reason="the loopback address \`$source\`"
+      elif [[ "$source" == "'unsafe-eval'" ]]; then
+        reason="\`$source\`"
+      elif [[ "$source" == *'*'* ]]; then
+        reason="the wildcard \`$source\`"
+      elif [[ "$source" == ws:* || "$source" == wss:* ]]; then
+        reason="the websocket origin \`$source\`"
+      elif [[ "$source" == http:* || "$source" == https:* ]]; then
+        reason="the network origin \`$source\`"
+      elif [[ "$source" == data:* && "$name" != "img-src" ]]; then
+        reason="\`$source\` outside \`img-src\`"
+      else
+        continue
+      fi
+      printf '%s allows %s\n' "$name" "$reason"
+    done
+  done
+  return 0
+}
+
+csp_reject_development_origins() {
+  local policy=$1 label=$2 out line
+  out="$(csp_violations "$policy")"
+  if [[ -n "$out" ]]; then
+    while IFS= read -r line; do
+      printf 'check: csp: %s\n' "$line" >&2
+    done <<<"$out"
+    die "check: csp: the $label names a development or network origin"
+  fi
+}
+
 check_csp() {
   local binary=$1
   local prod dev want count_prod count_dev
@@ -288,12 +367,7 @@ check_csp() {
   prod="$(csp_policy csp)"
   dev="$(csp_policy devCsp)"
 
-  case "$prod" in
-    *localhost:1420*) die "check: csp: the production policy names localhost:1420: $prod" ;;
-  esac
-  case "$prod" in
-    *ws:*) die "check: csp: the production policy names a ws: origin: $prod" ;;
-  esac
+  csp_reject_development_origins "$prod" "production policy"
 
   case "$dev" in
     "$prod"*) want=2 ;;
@@ -564,9 +638,40 @@ selftest_notices() {
   echo "selftest: notices: all 4 mutations rejected"
 }
 
+selftest_csp_add_source() {
+  local policy=$1 want=$2 extra=$3
+  awk -v want="$want" -v extra="$extra" '{
+    n = split($0, parts, ";")
+    joined = ""
+    for (i = 1; i <= n; i++) {
+      d = parts[i]
+      sub(/^[ \t]+/, "", d); sub(/[ \t]+$/, "", d)
+      if (d == "") continue
+      if (d == want || substr(d, 1, length(want) + 1) == want " ") d = d " " extra
+      joined = (joined == "" ? d : joined "; " d)
+    }
+    print joined
+  }' <<<"$policy"
+}
+
+selftest_csp_expect_reject() {
+  local label=$1 expected=$2 policy=$3
+  local out status=0
+  out="$(csp_reject_development_origins "$policy" "mutated production policy" 2>&1)" || status=$?
+  if [[ "$status" -eq 0 ]]; then
+    die "selftest: csp: $label was accepted; the directive parse must reject it"
+  fi
+  case "$out" in
+    *"$expected"*) ;;
+    *) die "selftest: csp: $label failed without naming $expected: $out" ;;
+  esac
+  echo "selftest: csp: rejected $label, naming $expected"
+}
+
 selftest_csp() {
   command -v git >/dev/null 2>&1 || die "selftest: git is required to read HEAD:src-tauri/tauri.conf.json"
   local prod dev work out status
+  local mutation source directive expected
   local prev_tmp="$check_tmp"
   prod="$(csp_policy csp)"
   dev="$(csp_policy devCsp)"
@@ -596,6 +701,31 @@ selftest_csp() {
   grep -qx 'csp: production x2, dev x1 embedded, no dev origins' <<<"$out" \
     || die "selftest: csp: the accepted file did not print the csp line: $out"
   echo "selftest: csp: accepted the production-plus-dev file (production x2, dev x1)"
+
+  # Every banned-source rule gets a mutation of the shipped production policy,
+  # so a rule that stops firing fails the selftest by name.
+  local -a mutations=(
+    'connect-src|http://127.0.0.1:8080|the loopback address `http://127.0.0.1:8080`'
+    'connect-src|http://[::1]:9090|the loopback address `http://[::1]:9090`'
+    'connect-src|wss://localhost:5000|the development host `wss://localhost:5000`'
+    'connect-src|wss://relay.example.test:5000|the websocket origin `wss://relay.example.test:5000`'
+    'connect-src|https://cdn.example.test|the network origin `https://cdn.example.test`'
+    'img-src|*|the wildcard `*`'
+    "script-src|'unsafe-eval'|'unsafe-eval'"
+    'script-src|data:|`data:` outside `img-src`'
+  )
+  for mutation in "${mutations[@]}"; do
+    IFS='|' read -r directive source expected <<<"$mutation"
+    selftest_csp_expect_reject "$directive $source" "$expected" \
+      "$(selftest_csp_add_source "$prod" "$directive" "$source")"
+  done
+
+  selftest_csp_expect_reject "a repeated connect-src" "repeats the \`connect-src\` directive" \
+    "$prod; connect-src 'self'"
+
+  selftest_csp_expect_reject "a connect-src split across lines" \
+    'the loopback address `http://127.0.0.1:8080`' \
+    $'default-src \'self\'; connect-src \'self\'\nhttp://127.0.0.1:8080'
 
   rm -rf -- "$work"
   check_tmp="$prev_tmp"

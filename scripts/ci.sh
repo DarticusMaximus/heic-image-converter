@@ -26,12 +26,15 @@ Subcommands:
             the strace capture to PASS with zero IP sockets, require the parser selftest to
             pass, and require the injected network control (a shim forced into the app with
             LD_PRELOAD that opens an AF_INET connect) to make the audit FAIL after a
-            successful conversion. The artifact carries the licence set and the dependency
-            inventory under /usr/share/doc/heic-image-converter/. Not part of `all`.
-            Local-only. Needs a container engine (HIC_CONTAINER_ENGINE, default docker, else
-            podman) and git, tar, sha256sum, file, readelf. CI_PACKAGE_DIR picks the workspace
-            and needs about 12 GiB free; it must be outside the repository. Refuses a dirty
-            tree: the artifact is built from HEAD only
+            successful conversion. The first step is the production-CSP config test
+            (cargo test --locked --lib production_csp), so a policy naming a development
+            origin fails before the build starts. The artifact carries the licence set and
+            the dependency inventory under /usr/share/doc/heic-image-converter/. Not part of
+            `all`. Local-only. Needs cargo, a container engine (HIC_CONTAINER_ENGINE,
+            default docker, else podman), and git, tar, sha256sum, file, readelf.
+            CI_PACKAGE_DIR picks the workspace and needs about 12 GiB free; it must be
+            outside the repository. Refuses a dirty tree: the artifact is built from HEAD
+            only
   all       Run trust, then frontend, then rust, then build; stop at the first failure
 
 Options:
@@ -132,6 +135,16 @@ build() {
 
 package() {
   echo "==> AppImage package gate"
+
+  # The artifact check can only see the policy bytes inside the built binary, and
+  # only after the whole build. This test reads src-tauri/tauri.conf.json before
+  # the build starts, so a policy naming a development origin fails in seconds
+  # instead of after the container build and bundle.
+  echo "==> Production CSP config test (before the build)"
+  command -v cargo >/dev/null 2>&1 \
+    || die "package gate: cargo is not on PATH; the production-CSP config test must run before the build"
+  ( cd src-tauri && cargo test --locked --lib production_csp )
+
   scripts/appimage/build.sh
 
   local artifact
