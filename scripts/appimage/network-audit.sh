@@ -9,11 +9,12 @@ Usage: scripts/appimage/network-audit.sh <trace-file>
        scripts/appimage/network-audit.sh --selftest
 
 Decide a no-network run from an strace -f -qq capture. The parser is an
-allowlist: socket(AF_*), socketpair(AF_*) and every sa_family=AF_* record must
-name AF_UNIX or AF_NETLINK. Any other family (AF_INET, AF_INET6, AF_PACKET,
-AF_VSOCK, AF_XDP, AF_TIPC, AF_BLUETOOTH, ... or an unrecognised AF_* token) fails
-the audit. An io_uring ring submission also fails: the operation handed to the
-ring cannot be verified from the trace, so no family can be ruled out.
+allowlist by record: the first argument of every socket()/socketpair() call and
+every sa_family= value must be exactly AF_UNIX or AF_NETLINK. Whatever the record
+names — an AF_* symbol, a hex or decimal number, `0x2e /* AF_??? */`, any other
+token, or nothing — is taken as the family and fails unless it is one of the two
+allowed. An io_uring ring submission also fails: the operation handed to the ring
+cannot be verified from the trace, so no family can be ruled out.
 
 The audit passes only when the trace covered the app, followed a WebKit child,
 and named no family outside the two allowed ones.
@@ -41,8 +42,15 @@ classify() {
     *"io_uring ring submission"*) printf 'io_uring\n' ;;
     *"family outside the allowlist"*)
       local family
-      family="$(sed -n 's/.*got: //p' <<<"$1" | head -n 1 | tr -d '[:space:]')"
-      printf '%s\n' "${family,,}"
+      family="$(sed -n 's/.*got: //p' <<<"$1" | head -n 1)"
+      family="${family%%,*}"
+      family="${family#"${family%%[![:space:]]*}"}"
+      family="${family%"${family##*[![:space:]]}"}"
+      case "$family" in
+        [0-9]*) printf 'numeric\n' ;;
+        AF_*) printf '%s\n' "${family,,}" ;;
+        *) printf 'other\n' ;;
+      esac
       ;;
     *) printf 'unknown\n' ;;
   esac
@@ -66,17 +74,41 @@ audit() {
 
   local summary counts_line bad_line offenders bad_families
   if ! summary="$(awk '
-    function note_family(family) {
+    function trim(s) {
+      sub(/^[ \t]+/, "", s)
+      sub(/[ \t]+$/, "", s)
+      return s
+    }
+    function note_family(value,   family) {
+      family = trim(value)
+      if (family == "") family = "<empty>"
       if (family == "AF_UNIX") { unix++; return 0 }
       if (family == "AF_NETLINK") { netlink++; return 0 }
       if (family == "AF_INET") inet4++
       else if (family == "AF_INET6") inet6++
       if (!(family in bad_seen)) {
         bad_seen[family] = 1
-        bad_list = bad_list (bad_list == "" ? "" : " ") family
+        bad_list = bad_list (bad_list == "" ? "" : ", ") family
       }
       bad_total++
       return 1
+    }
+    function note_first_argument(prefix, line,   start, value) {
+      if (!match(line, prefix)) return
+      start = RSTART + RLENGTH
+      value = substr(line, start)
+      if (!sub(/,.*/, "", value)) sub(/\).*/, "", value)
+      if (note_family(value)) line_off = 1
+    }
+    function note_sa_families(line,   rest, start, value) {
+      rest = line
+      while (match(rest, /sa_family=/)) {
+        start = RSTART + RLENGTH
+        value = substr(rest, start)
+        sub(/[,}].*/, "", value)
+        if (note_family(value)) line_off = 1
+        rest = substr(rest, start)
+      }
     }
     {
       lines++
@@ -87,19 +119,9 @@ audit() {
         line_off = 1
       }
 
-      if (match($0, /socket(pair)?\(AF_[A-Za-z0-9_]+/)) {
-        family = substr($0, RSTART, RLENGTH)
-        sub(/^socket(pair)?\(/, "", family)
-        line_off = note_family(family) || line_off
-      }
-
-      rest = $0
-      while (match(rest, /sa_family=AF_[A-Za-z0-9_]+/)) {
-        family = substr(rest, RSTART, RLENGTH)
-        sub(/^sa_family=/, "", family)
-        line_off = note_family(family) || line_off
-        rest = substr(rest, RSTART + RLENGTH)
-      }
+      note_first_argument("socketpair\\(", $0)
+      note_first_argument("socket\\(", $0)
+      note_sa_families($0)
 
       if (line_off && off_n < 20) off[off_n++] = $0
 
@@ -193,6 +215,7 @@ selftest() {
   run_case trace-socket.txt "$dir/trace-socket.txt" af_inet6 'socket(AF_INET6,'
   run_case trace-io-uring.txt "$dir/trace-io-uring.txt" io_uring 'io_uring_enter'
   run_case trace-vsock.txt "$dir/trace-vsock.txt" af_vsock 'sa_family=AF_VSOCK'
+  run_case trace-af-unknown-numeric.txt "$dir/trace-af-unknown-numeric.txt" numeric '0x2e /* AF_??? */'
 
   tmpdir="$(mktemp -d "${TMPDIR:-/tmp}/hic-audit-selftest.XXXXXX")"
   trap 'rm -rf -- "$tmpdir"' EXIT
@@ -209,11 +232,11 @@ selftest() {
 TRACE
 
   inline_case() {
-    local name=$1 expect=$2 line=$3
+    local name=$1 expect=$2 line=$3 must=${4-}
     local file="$tmpdir/$name.trace"
     cp -- "$tmpdir/base.trace" "$file"
     [[ -z "$line" ]] || printf '%s\n' "$line" >> "$file"
-    run_case "$name" "$file" "$expect"
+    run_case "$name" "$file" "$expect" "$must"
   }
 
   inline_case allowlist-pass pass ""
@@ -228,7 +251,13 @@ TRACE
   inline_case socketpair-af-tipc af_tipc ' 1240 socketpair(AF_TIPC, SOCK_RDM|SOCK_CLOEXEC, 0, [15, 16]) = 0'
   inline_case socket-af-bluetooth af_bluetooth ' 1240 socket(AF_BLUETOOTH, SOCK_RAW|SOCK_CLOEXEC, BTPROTO_HCI) = 15'
   inline_case getsockname-af-packet af_packet ' 1240 getsockname(15, {sa_family=AF_PACKET, sll_family=AF_PACKET, sll_protocol=htons(ETH_P_ALL), sll_ifindex=if_nametoindex("eth0"), sll_hatype=0, sll_pkttype=0, sll_halen=0}, [20]) = 0'
-  inline_case socket-af-unknown af_future ' 1240 socket(AF_FUTURE, SOCK_STREAM|SOCK_CLOEXEC, 0) = 15'
+  inline_case socket-hex-comment numeric ' 1241 socket(0x2e /* AF_??? */, SOCK_STREAM|SOCK_CLOEXEC, 0) = -1 EPERM (Operation not permitted)'
+  inline_case connect-hex-comment numeric ' 1241 connect(3, {sa_family=0x2e /* AF_??? */, sa_data="...", ...}, 32) = -1 EINVAL (Invalid argument)'
+  inline_case socket-dec numeric ' 1242 socket(9999, SOCK_STREAM|SOCK_CLOEXEC, 0) = -1 EPERM (Operation not permitted)'
+  inline_case socket-hex numeric ' 1242 socket(0x270f, SOCK_STREAM|SOCK_CLOEXEC, 0) = -1 EPERM (Operation not permitted)'
+  inline_case connect-dec numeric ' 1242 connect(3, {sa_family=9999, sa_data="...", ...}, 32) = -1 EINVAL (Invalid argument)'
+  inline_case socket-af-unknown 'af_???' ' 1242 socket(AF_??? , SOCK_STREAM|SOCK_CLOEXEC, 0) = -1 EPERM (Operation not permitted)'
+  inline_case socket-empty 'other' ' 1242 socket(, SOCK_STREAM|SOCK_CLOEXEC, 0) = -1 EINVAL (Invalid argument)' '<empty>'
   inline_case io-uring io_uring $' 1240 io_uring_setup(8, {flags=0, sq_thread_cpu=0, sq_thread_idle=0, features=0, wq_fd=0, resv=[1, 1, 1]}) = 6\n 1240 io_uring_enter(6, 2, 2, IORING_ENTER_GETEVENTS, NULL, 8) = 2'
 
   rm -rf -- "$tmpdir"

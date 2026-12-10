@@ -1,0 +1,8 @@
+ 1240 execve("/tmp/.mount_heicimQ4xT2/usr/bin/heic-image-converter", ["/tmp/.mount_heicimQ4xT2/usr/bin/heic-image-converter"], 0x7ffdd00d2e88 /* 68 vars */) = 0
+ 1240 socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0) = 3
+ 1240 connect(3, {sa_family=AF_UNIX, sun_path="/run/user/1000/bus"}, 110) = 0
+ 1367 execve("/usr/bin/bwrap", ["bwrap", "--unshare-all", "--die-with-parent", "--ro-bind", "/tmp/.mount_heicimQ4xT2", "/tmp/.mount_heicimQ4xT2"], 0x7fff5c1a0e10 /* 66 vars */) = 0
+ 1367 execve("/tmp/.mount_heicimQ4xT2/usr/lib/webkit2gtk-4.1/WebKitNetworkProcess", ["WebKitNetworkProcess", "14", "16", "14"], 0x7fff5c1a1120 /* 57 vars */) = 0
+ 1389 execve("/tmp/.mount_heicimQ4xT2/usr/lib/webkit2gtk-4.1/WebKitWebProcess", ["WebKitWebProcess", "20", "24"], 0x7fff5c1a1450 /* 57 vars */) = 0
+ 1241 socket(0x2e /* AF_??? */, SOCK_STREAM|SOCK_CLOEXEC, 0) = -1 EPERM (Operation not permitted)
+ 1241 connect(3, {sa_family=0x2e /* AF_??? */, sa_data="...", ...}, 32) = -1 EINVAL
