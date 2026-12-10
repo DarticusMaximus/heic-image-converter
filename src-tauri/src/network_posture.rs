@@ -54,9 +54,14 @@
 //!   to the declaring file's directory, whatever the target's extension and
 //!   including a `path` nested in `cfg_attr`. Every cfg-selected candidate that
 //!   exists is read; a missing literal `#[path]` target fails closed only when
-//!   the declaration is not gated by `#[cfg]`/`#[cfg_attr]`. Ordinary
-//!   `mod name;` is not resolved by name: the package-tree walk already scans
-//!   every `.rs` under the package.
+//!   the declaration is not gated by `#[cfg]`/`#[cfg_attr]`. A plain `mod name;`
+//!   declared in a file reached by `include!` or by a file `#[path]` target is
+//!   resolved beside that file (`name.rs`, then `name/mod.rs`) and recursed, with
+//!   a missing ungated module failing closed; a plain-module file reached that
+//!   way uses the ordinary `foo.rs` → `foo/` or `mod.rs` rule for its own
+//!   children. Ordinary `mod name;` in a file found by the package-tree or
+//!   inline-directory walk is not resolved by name, because that walk already
+//!   scans every `.rs` under the directory.
 //!
 //!   Because the scan is over the directory tree, reachability is irrelevant: a
 //!   decoy layout, an unreferenced file, a raw identifier, a `#[path]`
@@ -1005,14 +1010,67 @@ fn is_cfg_gated(attributes: &[syn::Attribute]) -> bool {
         .any(|attribute| attribute.path().is_ident("cfg") || attribute.path().is_ident("cfg_attr"))
 }
 
+/// How a file was reached, because rustc resolves its child modules differently
+/// for each. Only a literal `include!` target and a file named by `#[path]` own
+/// their directory for plain `mod name;` children; a plain-module file follows
+/// the ordinary `foo.rs` → `foo/` or `mod.rs` rule. A file found by the
+/// package-tree or inline-`#[path]` directory walk needs no plain-module
+/// resolution, because that walk already covers the directory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    Tree,
+    Include,
+    PathFile,
+    PathDirectory,
+    Child,
+}
+
+impl Reach {
+    fn bit(self) -> u8 {
+        match self {
+            Reach::Tree => 1,
+            Reach::Include => 2,
+            Reach::PathFile => 4,
+            Reach::PathDirectory => 8,
+            Reach::Child => 16,
+        }
+    }
+
+    fn resolves_plain_mods(self) -> bool {
+        matches!(self, Reach::Include | Reach::PathFile | Reach::Child)
+    }
+
+    fn owns_its_directory(self) -> bool {
+        matches!(self, Reach::Include | Reach::PathFile)
+    }
+}
+
+/// The directory rustc searches for the child modules of the module loaded from
+/// `file`: beside a crate root or a `mod.rs`, under a directory named after the
+/// stem for any other `foo.rs`.
+fn module_directory(file: &Path) -> PathBuf {
+    let directory = file.parent().unwrap_or(Path::new("."));
+    let stem = file
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("");
+    if matches!(stem, "lib" | "main" | "build" | "mod") {
+        directory.to_path_buf()
+    } else {
+        directory.join(stem)
+    }
+}
+
 /// One parsed source file's literal `include!` targets and literal `#[path]`
-/// modules, resolved against that file's position. Ordinary `mod name;`
-/// declarations are not resolved: the package-tree walk already scans every
-/// `.rs` under the package, and only literal paths add a file outside it.
+/// modules, resolved against that file's position. Plain `mod name;` is resolved
+/// only for a file reached outside the package tree (by `include!` or `#[path]`),
+/// because the package-tree and inline-directory walks already cover their own
+/// directories.
 struct IncludeCollector<'a> {
     walk: &'a mut SourceWalk,
     file: String,
     file_directory: PathBuf,
+    plain_mod_directory: Option<PathBuf>,
     include_aliases: BTreeSet<String>,
 }
 
@@ -1028,19 +1086,35 @@ impl<'ast> Visit<'ast> for IncludeCollector<'_> {
                     self.walk.walk_path_directory(&path);
                 }
             }
-        } else {
+        } else if !candidates.is_empty() {
             let name = item.ident.unraw().to_string();
             let mut followed = false;
             for candidate in &candidates {
                 let path = self.file_directory.join(candidate);
                 if path.is_file() {
-                    self.walk.scan_file(&path);
+                    self.walk.scan_file(&path, Reach::PathFile);
                     followed = true;
                 }
             }
-            if !followed && !candidates.is_empty() && !is_cfg_gated(&item.attrs) {
+            if !followed && !is_cfg_gated(&item.attrs) {
                 self.walk
                     .missing_path_target(&self.file, &name, &candidates, &self.file_directory);
+            }
+        } else if let Some(directory) = self.plain_mod_directory.clone() {
+            let name = item.ident.unraw().to_string();
+            let candidates = [
+                directory.join(format!("{name}.rs")),
+                directory.join(&name).join("mod.rs"),
+            ];
+            let mut followed = false;
+            for candidate in &candidates {
+                if candidate.is_file() {
+                    self.walk.scan_file(candidate, Reach::Child);
+                    followed = true;
+                }
+            }
+            if !followed && !is_cfg_gated(&item.attrs) {
+                self.walk.missing_module(&self.file, &name, &candidates);
             }
         }
         syn::visit::visit_item_mod(self, item);
@@ -1079,7 +1153,7 @@ impl IncludeCollector<'_> {
             Ok(literals) if literals.len() == 1 => {
                 let candidate = self.file_directory.join(literals[0].value());
                 if candidate.is_file() {
-                    self.walk.scan_file(&candidate);
+                    self.walk.scan_file(&candidate, Reach::Include);
                 } else {
                     self.walk.missing_include(&candidate);
                 }
@@ -1154,7 +1228,7 @@ fn pruned_directory(entry: &walkdir::DirEntry, package_roots: &BTreeSet<PathBuf>
 struct SourceWalk {
     root: PathBuf,
     package_roots: BTreeSet<PathBuf>,
-    seen: BTreeSet<PathBuf>,
+    seen: BTreeMap<PathBuf, u8>,
     documents: BTreeMap<PathBuf, String>,
     build_scripts: BTreeSet<PathBuf>,
     aliases: BTreeSet<String>,
@@ -1176,7 +1250,7 @@ impl SourceWalk {
         Self {
             root: root.to_path_buf(),
             package_roots,
-            seen: BTreeSet::new(),
+            seen: BTreeMap::new(),
             documents: BTreeMap::new(),
             build_scripts,
             aliases: BTreeSet::from(["include".to_owned()]),
@@ -1198,7 +1272,7 @@ impl SourceWalk {
             self.bindings.clear();
             self.violations.clear();
             for target in targets {
-                self.scan_file(&target.own_file);
+                self.scan_file(&target.own_file, Reach::Tree);
             }
             for directory in &directories {
                 self.walk_directory(directory);
@@ -1257,7 +1331,7 @@ impl SourceWalk {
         }
         self.violations.extend(errors);
         for file in files {
-            self.scan_file(&file);
+            self.scan_file(&file, Reach::Tree);
         }
     }
 
@@ -1267,7 +1341,7 @@ impl SourceWalk {
     /// loop or walk error fails closed.
     fn walk_path_directory(&mut self, directory: &Path) {
         if directory.is_file() {
-            self.scan_file(directory);
+            self.scan_file(directory, Reach::PathDirectory);
             return;
         }
         if !directory.is_dir() {
@@ -1297,11 +1371,11 @@ impl SourceWalk {
         }
         self.violations.extend(errors);
         for file in files {
-            self.scan_file(&file);
+            self.scan_file(&file, Reach::PathDirectory);
         }
     }
 
-    fn scan_file(&mut self, file: &Path) {
+    fn scan_file(&mut self, file: &Path, reach: Reach) {
         let Ok(canonical) = file.canonicalize() else {
             self.violations.push(format!(
                 "{}: could not be resolved; failing closed",
@@ -1309,8 +1383,21 @@ impl SourceWalk {
             ));
             return;
         };
-        if !self.seen.insert(canonical.clone()) {
-            return;
+        // A file can be reached by the package tree and by an `include!`/`#[path]`
+        // that needs its plain child modules resolved. Track each reach kind
+        // separately so the later reach still runs; duplicate token hits are
+        // collapsed when violations are deduplicated.
+        let reach_bit = reach.bit();
+        match self.seen.entry(canonical.clone()) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                if *entry.get() & reach_bit != 0 {
+                    return;
+                }
+                *entry.get_mut() |= reach_bit;
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(reach_bit);
+            }
         }
         let relative = self.relative(&canonical);
         let text = match std::fs::read_to_string(&canonical) {
@@ -1341,12 +1428,22 @@ impl SourceWalk {
         };
 
         let file_directory = canonical.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let plain_mod_directory = if reach.resolves_plain_mods() {
+            Some(if reach.owns_its_directory() {
+                file_directory.clone()
+            } else {
+                module_directory(&canonical)
+            })
+        } else {
+            None
+        };
         collect_file_use_bindings(&parsed, &mut self.bindings);
         let include_aliases = self.aliases.clone();
         let mut collector = IncludeCollector {
             walk: self,
             file: relative,
             file_directory,
+            plain_mod_directory,
             include_aliases,
         };
         collector.visit_file(&parsed);
@@ -1373,6 +1470,17 @@ impl SourceWalk {
             .join(", ");
         self.violations.push(format!(
             "{site}: `mod {name}` `#[path]` target does not exist ({listed}); failing closed"
+        ));
+    }
+
+    fn missing_module(&mut self, site: &str, name: &str, candidates: &[PathBuf]) {
+        let listed = candidates
+            .iter()
+            .map(|candidate| self.relative(candidate))
+            .collect::<Vec<_>>()
+            .join(", ");
+        self.violations.push(format!(
+            "{site}: `mod {name}` resolves to no source file ({listed}); failing closed"
         ));
     }
 
@@ -2237,6 +2345,113 @@ fn an_include_outside_the_source_directory_is_followed() {
             line.contains("src-tauri/generated/payload.inc") && line.contains("std::net::")
         }),
         "a literal `include!` target outside the source directory must still be followed; got {violations:?}"
+    );
+}
+
+#[test]
+fn an_included_file_outside_the_package_resolves_its_child_module_beside_it() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "include!(\"../../data/payload.inc\");\n",
+        ),
+        ("data/payload.inc", "mod child;\n"),
+        ("data/child.rs", "use std::net::TcpStream;\n"),
+    ]);
+    assert!(
+        violations
+            .iter()
+            .any(|line| line.contains("data/child.rs") && line.contains("std::net::")),
+        "an included file outside the package must resolve `mod child;` beside itself; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_nested_include_mod_include_chain_is_followed() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "include!(\"../../data/payload.inc\");\n",
+        ),
+        ("data/payload.inc", "mod child;\n"),
+        ("data/child.rs", "include!(\"nested.inc\");\n"),
+        ("data/nested.inc", "use std::net::TcpStream;\n"),
+    ]);
+    assert!(
+        violations
+            .iter()
+            .any(|line| line.contains("data/nested.inc") && line.contains("std::net::")),
+        "an include → mod → include chain outside the package must be followed; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_cross_file_include_alias_resolves_its_child_module_beside_the_include() {
+    let violations = scan_files(&[
+        ("src-tauri/src/lib.rs", "mod alias;\nmod caller;\n"),
+        ("src-tauri/src/alias.rs", "pub use std::include as inc;\n"),
+        (
+            "src-tauri/src/caller.rs",
+            "use crate::alias::inc;\ninc!(\"../../data/payload.inc\");\n",
+        ),
+        ("data/payload.inc", "mod child;\n"),
+        ("data/child.rs", "use std::net::TcpStream;\n"),
+    ]);
+    assert!(
+        violations
+            .iter()
+            .any(|line| line.contains("data/child.rs") && line.contains("std::net::")),
+        "an include reached through a cross-file alias must resolve `mod child;` beside the included file; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_path_module_file_resolves_its_child_module_beside_it() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "#[path = \"../../generated/holder.rs\"]\nmod holder;\n",
+        ),
+        ("generated/holder.rs", "mod child;\n"),
+        ("generated/child.rs", "use std::net::TcpStream;\n"),
+    ]);
+    assert!(
+        violations
+            .iter()
+            .any(|line| line.contains("generated/child.rs") && line.contains("std::net::")),
+        "a `#[path]`-reached file must resolve its plain `mod child;` beside itself; got {violations:?}"
+    );
+}
+
+#[test]
+fn a_gated_missing_module_in_a_path_reached_file_is_skipped() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "#[path = \"../../generated/holder.rs\"]\nmod holder;\n",
+        ),
+        ("generated/holder.rs", "#[cfg(windows)]\nmod absent;\n"),
+    ]);
+    assert!(
+        violations.is_empty(),
+        "a cfg-gated plain module whose source is absent may be compiled out and must be skipped; got {violations:?}"
+    );
+}
+
+#[test]
+fn an_ungated_missing_module_in_a_path_reached_file_fails_closed() {
+    let violations = scan_files(&[
+        (
+            "src-tauri/src/lib.rs",
+            "#[path = \"../../generated/holder.rs\"]\nmod holder;\n",
+        ),
+        ("generated/holder.rs", "mod absent;\n"),
+    ]);
+    assert!(
+        violations
+            .iter()
+            .any(|line| line.contains("generated/absent.rs") && line.contains("failing closed")),
+        "an ungated plain module in a `#[path]`-reached file whose source is absent must fail closed naming it; got {violations:?}"
     );
 }
 
