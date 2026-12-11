@@ -134,6 +134,15 @@ jobs:
       - name: Windows package gate
         run: ./scripts/ci.sh package-windows
 
+      - name: Upload the portable zip
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-portable-zip
+          path: |
+            src-tauri/target/windows/*.zip
+            src-tauri/target/windows/*.sha256
+          if-no-files-found: error
+
   build:
     name: Release build
     runs-on: ubuntu-24.04

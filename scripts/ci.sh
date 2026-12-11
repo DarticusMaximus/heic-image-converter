@@ -39,13 +39,14 @@ Subcommands:
             Windows-only (Git Bash or MSYS2 on Windows). Build the x64 release exe from a clean
             HEAD, generate the Windows dependency inventory into a throwaway workspace, then
             stage the exe and nine documents (LICENSE, THIRD-PARTY-NOTICES.md, the generated
-            inventory, IT-ONE-PAGER.md, and the five files under licenses/) into
-            src-tauri/target/windows/heic-image-converter-<version>-windows-x64/ and verify that
-            the staged set is exactly the expected files, including the one-pager's SHA-256. An
-            unexpected DLL beside the exe fails; WebView2Loader.dll is staged when the build
-            emits it so the package stays runnable. Needs npm ci first. Not part of `all`. The
-            zip archive and its .sha256 under src-tauri/target/windows/ are not written yet;
-            they follow in the next stage of this gate
+            inventory, IT-ONE-PAGER.md, and the five files under licenses/), zip them so the
+            archive has one top-level folder, extract that zip and recompute every SHA-256, then
+            write the zip and its .sha256 to src-tauri/target/windows/. An unexpected DLL beside
+            the exe fails; WebView2Loader.dll is staged when the build emits it so the package
+            stays runnable. The zip is written entry by entry with System.IO.Compression, so its
+            entry names use forward slashes on Windows PowerShell 5.1 and PowerShell 7 alike and
+            the archive has one top-level folder on any extractor. Requires a clean tree and
+            npm ci first. Not part of `all`
   all       Run trust, then frontend, then rust, then build; stop at the first failure
 
 Options:

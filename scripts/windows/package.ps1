@@ -239,16 +239,17 @@ function Get-StageRelativePaths {
 # Both directions are checked on purpose: a missing file means the package is
 # incomplete, and an extra file means something other than the nine documents
 # and the exe reached the artifact.
-function Assert-StageContents {
+function Assert-PathSet {
     param(
-        [Parameter(Mandatory = $true)][string]$StageDirectory,
-        [Parameter(Mandatory = $true)][string[]]$ExpectedPaths
+        [Parameter(Mandatory = $true)][string]$Directory,
+        [Parameter(Mandatory = $true)][string[]]$ExpectedPaths,
+        [Parameter(Mandatory = $true)][string]$Where
     )
-    $actual = @(Get-StageRelativePaths -StageDirectory $StageDirectory)
+    $actual = @(Get-StageRelativePaths -StageDirectory $Directory)
     $missing = @($ExpectedPaths | Where-Object { $actual -cnotcontains $_ })
     $unexpected = @($actual | Where-Object { $ExpectedPaths -cnotcontains $_ })
     if ($missing.Count -eq 0 -and $unexpected.Count -eq 0) {
-        Write-Host "==> Staged set matches the expected $($ExpectedPaths.Count) files"
+        Write-Host "==> $Where matches the expected $($ExpectedPaths.Count) files"
         return
     }
     $report = New-Object System.Collections.Generic.List[string]
@@ -258,21 +259,24 @@ function Assert-StageContents {
     if ($unexpected.Count -gt 0) {
         $report.Add('unexpected: ' + (($unexpected | Sort-Object) -join ', '))
     }
-    throw ("staged package contents in {0} do not match the expected {1} files:`n{2}" -f $StageDirectory, $ExpectedPaths.Count, ($report -join "`n"))
+    throw ("{0} in {1} do not match the expected {2} files:`n{3}" -f $Where, $Directory, $ExpectedPaths.Count, ($report -join "`n"))
 }
 
-function Assert-StagedOnePager {
+function Assert-OnePagerHash {
     param(
-        [Parameter(Mandatory = $true)][string]$StageDirectory,
-        [Parameter(Mandatory = $true)][string]$ExpectedSha256
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$ExpectedSha256,
+        [Parameter(Mandatory = $true)][string]$Where
     )
-    $path = Join-Path $StageDirectory 'IT-ONE-PAGER.md'
-    $staged = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
-    $expected = $ExpectedSha256.ToLowerInvariant()
-    if (-not [string]::Equals($staged, $expected, [System.StringComparison]::Ordinal)) {
-        throw "IT-ONE-PAGER.md SHA-256 mismatch: staged copy is $staged, -OnePagerSha256 is $expected; the packaged page is not the page the caller hashed"
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "missing $Path; $Where must carry IT-ONE-PAGER.md"
     }
-    Write-Host "==> Staged IT-ONE-PAGER.md matches -OnePagerSha256 ($staged)"
+    $actual = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+    $expected = $ExpectedSha256.ToLowerInvariant()
+    if (-not [string]::Equals($actual, $expected, [System.StringComparison]::Ordinal)) {
+        throw "IT-ONE-PAGER.md SHA-256 mismatch in $Where ($Path): the copy is $actual, -OnePagerSha256 is $expected; the packaged page is not the page the caller hashed"
+    }
+    Write-Host "==> IT-ONE-PAGER.md matches -OnePagerSha256 in $Where ($actual)"
 }
 
 function Write-StageFacts {
@@ -293,13 +297,231 @@ function Write-StageFacts {
     }
 }
 
-function Write-HandoffFacts {
+function Reset-WindowsOutput {
+    if (-not (Test-Path -LiteralPath $windowsDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $windowsDir -Force | Out-Null
+        return
+    }
+    foreach ($entry in @(Get-ChildItem -LiteralPath $windowsDir -Force)) {
+        Remove-Item -LiteralPath $entry.FullName -Recurse -Force
+    }
+}
+
+# The zip is written entry by entry instead of through Compress-Archive, which
+# names entries with the host's separator: under Windows PowerShell 5.1 that is
+# a backslash, and every extractor but Expand-Archive then reads folder\file as
+# one flat name. Prefixing each relative path with the stage folder's leaf name
+# and replacing backslashes here makes a 5.1 host and a 7 host write the same
+# shape, so the one-top-level-folder contract holds on either.
+function New-PackageZip {
+    param([Parameter(Mandatory = $true)][string]$StageDirectory)
+    $stageRoot = (Get-Item -LiteralPath $StageDirectory).FullName.TrimEnd([System.IO.Path]::DirectorySeparatorChar, [System.IO.Path]::AltDirectorySeparatorChar)
+    $rootEntry = Split-Path -Leaf $stageRoot
+    $zipPath = Join-Path $windowsDir ($rootEntry + '.zip')
+
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    if (Test-Path -LiteralPath $zipPath -PathType Leaf) {
+        Remove-Item -LiteralPath $zipPath -Force
+    }
+    # Create truncates, but the file is removed first so the archive is never
+    # opened over a handle an extractor left behind.
+    $archive = [System.IO.Compression.ZipFile]::Open($zipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+    $prefix = $stageRoot + [System.IO.Path]::DirectorySeparatorChar
+    try {
+        foreach ($file in @(Get-ChildItem -LiteralPath $stageRoot -Recurse -File)) {
+            $relative = $file.FullName.Substring($prefix.Length).Replace('\', '/')
+            $entryName = $rootEntry + '/' + $relative
+            $entry = $archive.CreateEntry($entryName, [System.IO.Compression.CompressionLevel]::Optimal)
+            $source = [System.IO.File]::Open($file.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+            try {
+                $target = $entry.Open()
+                try {
+                    $source.CopyTo($target)
+                }
+                finally {
+                    $target.Dispose()
+                }
+            }
+            finally {
+                $source.Dispose()
+            }
+        }
+    }
+    finally {
+        $archive.Dispose()
+    }
+
+    if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf)) {
+        throw "the zip writer did not produce $zipPath; the package has no artifact"
+    }
+    return $zipPath
+}
+
+# The writer above puts forward slashes in every entry name by construction, so
+# this is an invariant on the artifact rather than a host gate: a backslash here
+# means the zip came from somewhere other than this script. Directory entries
+# are never written, so only file entries are inspected.
+function Assert-ZipEntrySeparators {
+    param([Parameter(Mandatory = $true)][string]$ZipPath)
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        $entryCount = $archive.Entries.Count
+        $backslashed = @($archive.Entries | Where-Object { $_.FullName.Contains('\') } | ForEach-Object { $_.FullName })
+    }
+    finally {
+        $archive.Dispose()
+    }
+    if ($backslashed.Count -gt 0) {
+        $preview = ($backslashed | Select-Object -First 5) -join ', '
+        throw ("{0} has {1} of {2} entries whose names use backslashes, e.g. {3}: the entry names are not forward-slash paths, so the archive would extract as one flat file name on anything but Expand-Archive; refusing to certify it" -f $ZipPath, $backslashed.Count, $entryCount, $preview)
+    }
+    Write-Host "==> Every zip entry name uses forward slashes ($entryCount entries)"
+}
+
+function Expand-PackageZip {
+    param(
+        [Parameter(Mandatory = $true)][string]$ZipPath,
+        [Parameter(Mandatory = $true)][string]$ExtractDirectory
+    )
+    New-Item -ItemType Directory -Path $ExtractDirectory -Force | Out-Null
+    Expand-Archive -LiteralPath $ZipPath -DestinationPath $ExtractDirectory -Force
+}
+
+function Get-ZipRootDirectory {
+    param(
+        [Parameter(Mandatory = $true)][string]$ExtractDirectory,
+        [Parameter(Mandatory = $true)][string]$ExpectedName
+    )
+    $entries = @(Get-ChildItem -LiteralPath $ExtractDirectory -Force)
+    if ($entries.Count -eq 0) {
+        throw "the zip extracted nothing into $ExtractDirectory; expected the single folder $ExpectedName"
+    }
+    if ($entries.Count -gt 1) {
+        $names = ($entries | ForEach-Object { $_.Name }) -join ', '
+        throw "the zip has $($entries.Count) top-level entries ($names); expected the single folder $ExpectedName, so an extract leaves one directory"
+    }
+    if (-not $entries[0].PSIsContainer) {
+        throw "the zip's only top-level entry is the file $($entries[0].Name); expected the folder $ExpectedName"
+    }
+    if ($entries[0].Name -cne $ExpectedName) {
+        throw "the zip's top-level folder is '$($entries[0].Name)'; expected '$ExpectedName'"
+    }
+    return $entries[0].FullName
+}
+
+function Assert-MzHeader {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "missing $Path; the zip must carry the release executable"
+    }
+    $stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+    try {
+        $header = New-Object byte[] 2
+        $read = $stream.Read($header, 0, 2)
+    }
+    finally {
+        $stream.Dispose()
+    }
+    if ($read -ne 2) {
+        throw "$Path is shorter than the two bytes of an MSVC PE header; expected MZ"
+    }
+    if ($header[0] -ne 0x4D -or $header[1] -ne 0x5A) {
+        throw ('{0} starts with 0x{1:X2} 0x{2:X2}; expected 0x4D 0x5A (MZ), so the zip does not carry a Windows executable' -f $Path, $header[0], $header[1])
+    }
+}
+
+function Assert-ZipRoundTrip {
+    param(
+        [Parameter(Mandatory = $true)][string]$ZipPath,
+        [Parameter(Mandatory = $true)][string]$ExtractDirectory,
+        [Parameter(Mandatory = $true)][string]$StageDirectory,
+        [Parameter(Mandatory = $true)][string[]]$ExpectedPaths,
+        [Parameter(Mandatory = $true)][string]$ExpectedOnePagerSha256
+    )
+    $expectedRoot = Split-Path -Leaf $StageDirectory
+    $extractedRoot = Get-ZipRootDirectory -ExtractDirectory $ExtractDirectory -ExpectedName $expectedRoot
+    Assert-PathSet -Directory $extractedRoot -ExpectedPaths $ExpectedPaths -Where "the contents extracted from $ZipPath"
+
+    $separator = [System.IO.Path]::DirectorySeparatorChar
+    foreach ($relative in $ExpectedPaths) {
+        $stagedPath = Join-Path $StageDirectory ($relative.Replace('/', $separator))
+        $extractedPath = Join-Path $extractedRoot ($relative.Replace('/', $separator))
+        $stagedHash = (Get-FileHash -LiteralPath $stagedPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $extractedHash = (Get-FileHash -LiteralPath $extractedPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        if (-not [string]::Equals($stagedHash, $extractedHash, [System.StringComparison]::Ordinal)) {
+            throw "zip round-trip hash mismatch for ${relative}: extracted $extractedHash, staged $stagedHash; the archive does not carry the staged bytes"
+        }
+    }
+    Write-Host "==> Every extracted file matches its staged SHA-256 ($($ExpectedPaths.Count) files)"
+
+    Assert-MzHeader -Path (Join-Path $extractedRoot $exeName)
+    Write-Host "==> Extracted $exeName starts with MZ"
+
+    Assert-OnePagerHash -Path (Join-Path $extractedRoot 'IT-ONE-PAGER.md') -ExpectedSha256 $ExpectedOnePagerSha256 -Where "the extracted zip $ZipPath"
+}
+
+function Write-ZipHashFile {
+    param(
+        [Parameter(Mandatory = $true)][string]$ZipPath,
+        [Parameter(Mandatory = $true)][string]$Sha256
+    )
+    $hashPath = $ZipPath + '.sha256'
+    $fileName = Split-Path -Leaf $ZipPath
+    # sha256sum -c reads "<hex><two spaces><name>"; ASCII with one LF and no BOM
+    # is the one encoding coreutils and Git Bash compare byte for byte.
+    $expectedText = $Sha256 + '  ' + $fileName + "`n"
+    [System.IO.File]::WriteAllText($hashPath, $expectedText, (New-Object System.Text.ASCIIEncoding))
+    $actual = [System.IO.File]::ReadAllBytes($hashPath)
+    $expected = (New-Object System.Text.ASCIIEncoding).GetBytes($expectedText)
+    if ($actual.Length -ne $expected.Length) {
+        throw "the .sha256 file $hashPath is $($actual.Length) bytes; expected exactly $($expected.Length) bytes of '<64 lowercase hex><two spaces>$fileName' plus a newline"
+    }
+    for ($i = 0; $i -lt $expected.Length; $i++) {
+        if ($actual[$i] -ne $expected[$i]) {
+            throw "the .sha256 file $hashPath differs at byte $i; expected '<64 lowercase hex><two spaces>$fileName' plus a newline, which sha256sum -c requires"
+        }
+    }
+    Write-Host "==> $hashPath is one sha256sum -c line naming $fileName"
+    return $hashPath
+}
+
+function Assert-WindowsOutput {
+    param(
+        [Parameter(Mandatory = $true)][string]$ZipPath,
+        [Parameter(Mandatory = $true)][string]$HashPath
+    )
+    $expected = @((Split-Path -Leaf $ZipPath), (Split-Path -Leaf $HashPath))
+    $actual = @(Get-ChildItem -LiteralPath $windowsDir -Force | ForEach-Object { $_.Name })
+    $missing = @($expected | Where-Object { $actual -cnotcontains $_ })
+    $unexpected = @($actual | Where-Object { $expected -cnotcontains $_ })
+    if ($missing.Count -gt 0 -or $unexpected.Count -gt 0) {
+        $report = New-Object System.Collections.Generic.List[string]
+        if ($missing.Count -gt 0) {
+            $report.Add('missing: ' + (($missing | Sort-Object) -join ', '))
+        }
+        if ($unexpected.Count -gt 0) {
+            $report.Add('unexpected: ' + (($unexpected | Sort-Object) -join ', '))
+        }
+        throw ("{0} must hold only the zip and its .sha256:`n{1}" -f $windowsDir, ($report -join "`n"))
+    }
+    Write-Host "==> $windowsDir holds only $($expected -join ' and ')"
+}
+
+function Write-ArtifactFacts {
     param(
         [Parameter(Mandatory = $true)][string]$ExePath,
+        [Parameter(Mandatory = $true)][string]$ZipPath,
+        [Parameter(Mandatory = $true)][string]$ZipSha256,
         [Parameter(Mandatory = $true)][string]$Head
     )
 
     $exeItem = Get-Item -LiteralPath $ExePath
+    $zipItem = Get-Item -LiteralPath $ZipPath
+    Write-Host "artifact: $ZipPath"
+    Write-Host ("artifact size: {0} bytes" -f $zipItem.Length)
+    Write-Host "artifact SHA-256: $ZipSha256"
     Write-Host "exe: $ExePath"
     Write-Host ("exe size: {0} bytes" -f $exeItem.Length)
     Write-Host "certified HEAD: $Head"
@@ -331,26 +553,45 @@ function Write-HandoffFacts {
 }
 
 function Invoke-PackageGate {
+    $extractDir = $null
     try {
         Assert-OnePagerHashArgument -Value $OnePagerSha256
         Assert-Inventory -Path $Inventory
         Assert-CleanTree
         $head = Get-Head
         $version = Assert-VersionsMatch
+        Reset-WindowsOutput
         Invoke-ReleaseBuild
         $release = Assert-ReleaseOutput
         $includeLoader = [bool]$release.IncludeLoader
         $stageDir = Invoke-Stage -Version $version -ExePath $release.ExePath -InventoryPath $Inventory -IncludeLoader $includeLoader
         $expected = @(Get-ExpectedRelativePaths -IncludeLoader $includeLoader)
-        Assert-StageContents -StageDirectory $stageDir -ExpectedPaths $expected
-        Assert-StagedOnePager -StageDirectory $stageDir -ExpectedSha256 $OnePagerSha256
+        Assert-PathSet -Directory $stageDir -ExpectedPaths $expected -Where 'the staged package'
+        Assert-OnePagerHash -Path (Join-Path $stageDir 'IT-ONE-PAGER.md') -ExpectedSha256 $OnePagerSha256 -Where 'the stage'
         Write-StageFacts -StageDirectory $stageDir -IncludeLoader $includeLoader
-        Write-HandoffFacts -ExePath $release.ExePath -Head $head
-        Write-Host "package-windows: staged $($expected.Count) files for version $version (HEAD $head); the zip archive and its .sha256 are not written yet"
+
+        $zipPath = New-PackageZip -StageDirectory $stageDir
+        Assert-ZipEntrySeparators -ZipPath $zipPath
+        $extractDir = Join-Path ([System.IO.Path]::GetTempPath()) ('heic-image-converter-zip-check-' + [System.Guid]::NewGuid().ToString('N'))
+        Expand-PackageZip -ZipPath $zipPath -ExtractDirectory $extractDir
+        Assert-ZipRoundTrip -ZipPath $zipPath -ExtractDirectory $extractDir -StageDirectory $stageDir -ExpectedPaths $expected -ExpectedOnePagerSha256 $OnePagerSha256
+
+        $zipSha256 = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $hashPath = Write-ZipHashFile -ZipPath $zipPath -Sha256 $zipSha256
+        Write-ArtifactFacts -ExePath $release.ExePath -ZipPath $zipPath -ZipSha256 $zipSha256 -Head $head
+
+        Remove-Item -LiteralPath $stageDir -Recurse -Force
+        Assert-WindowsOutput -ZipPath $zipPath -HashPath $hashPath
+        Write-Host "package-windows: PASS (artifact: $zipPath, SHA-256: $zipSha256)"
     }
     catch {
         [Console]::Error.WriteLine('package gate: FAIL: ' + $_.Exception.Message)
         exit 1
+    }
+    finally {
+        if ($null -ne $extractDir -and (Test-Path -LiteralPath $extractDir)) {
+            Remove-Item -LiteralPath $extractDir -Recurse -Force
+        }
     }
 }
 
