@@ -114,14 +114,17 @@ sha256_of() {
   esac
 }
 
-# Every regular file under `include/` in an archive, as `path<TAB>sha256` rows sorted by path. python3's stdlib
-# zipfile is used because the checksum tools above cannot see inside a zip, python3 is already required to read the
-# manifest, and jq would be a new CI dependency. Exits 1 with a message when the archive cannot be read.
+# Every regular file under `include/` in an archive, as `path<TAB>sha256` rows sorted by path. The selected Python 3
+# interpreter's stdlib zipfile is used because the checksum tools above cannot see inside a zip, Python is already
+# required to read the manifest, and jq would be a new CI dependency. Exits 1 with a message when the archive cannot be
+# read.
 zip_include_sha256s() {
-  python3 - "$1" <<'PY'
+  "$python_bin" - "$1" <<'PY'
 import hashlib
 import sys
 import zipfile
+
+sys.stdout.reconfigure(newline="\n")
 
 archive = sys.argv[1]
 try:
@@ -144,20 +147,34 @@ for name, digest in sorted(rows):
 PY
 }
 
-# python3 reads the manifest because it is a JSON parser every supported machine already has: the ubuntu-24.04
-# GitHub runner ships it, and so does Arch. jq is not guaranteed there, so it would become a CI dependency.
+# The Python 3 interpreter is picked here, once, and every reader below uses the same one. `python3` is tried first,
+# but the name is accepted only when `-c` reports Python 3: Git for Windows resolves `python3` to the App Store
+# execution-alias stub, which `command -v` finds and which exits non-zero, while `python` is the real interpreter,
+# and a Python 2 `python` elsewhere is skipped the same way. JSON is read this way because every supported machine
+# already has a Python 3 — the ubuntu-24.04 GitHub runner ships one, and so does Arch — while jq is not guaranteed
+# there and would become a CI dependency.
+python_bin=""
 require_json_reader() {
-  command -v python3 >/dev/null 2>&1 ||
-    die "heif-artifacts: python3 is required to read $manifest, but it is not on PATH"
+  local candidate
+  for candidate in python3 python; do
+    command -v "$candidate" >/dev/null 2>&1 || continue
+    if "$candidate" -c 'import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)' >/dev/null 2>&1; then
+      python_bin="$candidate"
+      return 0
+    fi
+  done
+  die "heif-artifacts: neither python3 nor python reports Python 3; one is required to read $manifest"
 }
 
 # Prints the manifest's artifacts as tab-separated rows:
 #   archive, committed, bytes, sha256, lib, lib_sha256
 # A malformed manifest is an error, never a silently skipped check.
 manifest_rows() {
-  python3 - "$manifest" <<'PY'
+  "$python_bin" - "$manifest" <<'PY'
 import json
 import sys
+
+sys.stdout.reconfigure(newline="\n")
 
 path = sys.argv[1]
 try:
@@ -213,9 +230,11 @@ PY
 
 # Prints the release and the download URL template, tab-separated: release, url_template
 manifest_meta() {
-  python3 - "$manifest" <<'PY'
+  "$python_bin" - "$manifest" <<'PY'
 import json
 import sys
+
+sys.stdout.reconfigure(newline="\n")
 
 path = sys.argv[1]
 try:
@@ -281,7 +300,9 @@ check_extracted_headers() {
 
   local failures_before="$failures"
   local listing=""
-  if ! listing="$(zip_include_sha256s "$archive_path")"; then
+  # Windows Python writes CRLF to a pipe; the heredoc asks for LF and this strips the \r if a build ignores that. The
+  # digest is the last field of the row, so a stray byte would land in the hash and never in the path.
+  if ! listing="$(zip_include_sha256s "$archive_path" | tr -d '\r')"; then
     failures=$((failures + 1))
     return 0
   fi
@@ -624,7 +645,7 @@ verify() {
   require_json_reader
 
   local rows
-  rows="$(manifest_rows)" || exit 1
+  rows="$(manifest_rows | tr -d '\r')" || exit 1
 
   local archive committed bytes sha256 lib lib_sha256
   local path actual_bytes actual_sha failures=0 archives_checked=0 libs_checked=0
@@ -867,10 +888,10 @@ fetch() {
   [[ -d "$bundle_dir" ]] || die "heif-artifacts: bundle directory not found: $bundle_dir"
 
   local rows
-  rows="$(manifest_rows)" || exit 1
+  rows="$(manifest_rows | tr -d '\r')" || exit 1
 
   local meta release template
-  meta="$(manifest_meta)" || exit 1
+  meta="$(manifest_meta | tr -d '\r')" || exit 1
   IFS=$'\t' read -r release template <<<"$meta"
 
   local row_archive row_committed row_bytes row_sha row_lib row_lib_sha

@@ -13,3 +13,15 @@ src-tauri/tests/fixtures/*.heic binary
 # Committed codec archives are release binaries: never convert line endings or
 # merge them. The manifest and provenance docs are text and stay diffable.
 src-tauri/vendor/heif-bundles/*.zip binary
+
+# Git for Windows checks out with CRLF by default, and the trust gate breaks
+# three ways when it does: a CRLF scripts/ci.sh fails in bash, a CRLF
+# IT-ONE-PAGER.md fails the byte-exact one-pager check, and a CRLF Cargo.lock
+# misses the gate's line-anchored `^name = "heif-rs"$` and `^version = `
+# matches. The lock rule is targeted rather than a repo-wide `text=auto`, which
+# would risk the unmarked binary fixtures above; *.ps1 is marked so a PowerShell
+# script arrives LF in Git Bash too.
+*.sh text eol=lf
+*.md text eol=lf
+*.ps1 text eol=lf
+src-tauri/Cargo.lock text eol=lf
