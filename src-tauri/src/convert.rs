@@ -600,6 +600,20 @@ impl Drop for TempCleanup {
     }
 }
 
+fn lacks_hard_links(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(1) {
+        return true; // ERROR_INVALID_FUNCTION: FAT/exFAT reject CreateHardLinkW
+    }
+    false
+}
+
 /// Publishes `temp` under `target` without replacing an existing destination.
 ///
 /// On filesystems with hard links this is atomic: `hard_link` creates the
@@ -610,32 +624,40 @@ impl Drop for TempCleanup {
 /// best-effort and keeps the pre-planning race window documented in
 /// `docs/BEHAVIOR.md`.
 fn publish_no_clobber(temp: &Path, target: &Path, name: &str) -> Result<(), String> {
-    match std::fs::hard_link(temp, target) {
+    publish_via_link(
+        temp,
+        target,
+        name,
+        |from, to| std::fs::hard_link(from, to),
+        |path| std::fs::remove_file(path),
+    )
+}
+
+fn publish_via_link(
+    temp: &Path,
+    target: &Path,
+    name: &str,
+    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+    unlink: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    match link(temp, target) {
         Ok(()) => {
-            // `target` is now the published name. A failure to drop the temp
-            // name leaves a stray `.part` but must not remove `target`.
-            std::fs::remove_file(temp).map_err(|err| {
-                format!(
-                    "could not write file: {name} was published but its temp file remains: {err}"
-                )
-            })
+            let _ = unlink(temp);
+            Ok(())
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             Err(format!("could not write file: {name} already exists"))
         }
-        Err(err)
-            if err.kind() == std::io::ErrorKind::Unsupported
-                || err.kind() == std::io::ErrorKind::PermissionDenied =>
-        {
-            // No hard links here; fall back to check-then-rename, which cannot
-            // close the race on its own. This is the residual risk.
-            if taken_on_disk(target) {
-                return Err(format!("could not write file: {name} already exists"));
-            }
-            std::fs::rename(temp, target).map_err(|err| format!("could not write file: {err}"))
-        }
+        Err(err) if lacks_hard_links(&err) => publish_fallback(temp, target, name),
         Err(err) => Err(format!("could not write file: {err}")),
     }
+}
+
+fn publish_fallback(temp: &Path, target: &Path, name: &str) -> Result<(), String> {
+    if taken_on_disk(target) {
+        return Err(format!("could not write file: {name} already exists"));
+    }
+    std::fs::rename(temp, target).map_err(|err| format!("could not write file: {err}"))
 }
 
 /// Writes `bytes` to `target` via a sibling temp file and an atomic publish.
@@ -2017,6 +2039,190 @@ mod tests {
             partial_files(dir.path())
         );
     }
+
+    #[test]
+    fn lacks_hard_links_accepts_unsupported_and_permission_denied() {
+        for kind in [
+            std::io::ErrorKind::Unsupported,
+            std::io::ErrorKind::PermissionDenied,
+        ] {
+            let err = std::io::Error::new(kind, "no hard links here");
+            assert!(
+                lacks_hard_links(&err),
+                "{kind:?} must select the check-then-rename fallback"
+            );
+        }
+    }
+
+    #[test]
+    fn lacks_hard_links_rejects_already_exists() {
+        let err = std::io::Error::new(std::io::ErrorKind::AlreadyExists, "a sibling owns the name");
+        assert!(
+            !lacks_hard_links(&err),
+            "AlreadyExists is the no-clobber refusal, not a link-less volume"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn lacks_hard_links_accepts_exfat_error() {
+        let err = std::io::Error::from_raw_os_error(1);
+        assert!(
+            !matches!(
+                err.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ),
+            "raw error 1 must stay uncategorized so only the raw-code clause catches it"
+        );
+        assert!(
+            lacks_hard_links(&err),
+            "ERROR_INVALID_FUNCTION means the volume has no hard links"
+        );
+    }
+
+    #[test]
+    fn publish_fallback_refuses_an_existing_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("taken.png");
+        std::fs::write(&target, b"original bytes").expect("seed the target");
+        let temp = dir.path().join(".hic-0-0.part");
+        std::fs::write(&temp, b"replacement").expect("seed the temp");
+
+        let err = publish_fallback(&temp, &target, "taken.png").expect_err("existing target");
+
+        assert!(
+            err.contains("taken.png") && err.contains("already exists"),
+            "the error must name the target and say it exists, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&target).expect("read target"),
+            b"original bytes",
+            "the existing file must survive byte-identical"
+        );
+    }
+
+    #[test]
+    fn publish_fallback_refuses_a_case_only_sibling() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let existing = dir.path().join("Taken.PNG");
+        std::fs::write(&existing, b"original bytes").expect("seed the sibling");
+        let target = dir.path().join("taken.png");
+        let temp = dir.path().join(".hic-0-0.part");
+        std::fs::write(&temp, b"replacement").expect("seed the temp");
+
+        let err = publish_fallback(&temp, &target, "taken.png").expect_err("case-only sibling");
+
+        assert!(
+            err.contains("already exists"),
+            "the case-only sibling must be refused, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&existing).expect("read the sibling"),
+            b"original bytes",
+            "the case-only sibling must survive byte-identical"
+        );
+    }
+
+    #[test]
+    fn publish_fallback_publishes_a_free_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let temp = dir.path().join(".hic-0-0.part");
+        let target = dir.path().join("free.png");
+        std::fs::write(&temp, b"payload").expect("seed the temp");
+
+        publish_fallback(&temp, &target, "free.png").expect("publish a free target");
+
+        assert_eq!(
+            std::fs::read(&target).expect("read target"),
+            b"payload",
+            "the free target must receive the payload"
+        );
+        assert!(
+            !temp.exists(),
+            "the temp name must be gone after the rename"
+        );
+    }
+
+    #[test]
+    fn a_published_file_is_not_a_failure_when_the_temp_cannot_be_removed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let temp = dir.path().join(".hic-0-0.part");
+        let target = dir.path().join("published.png");
+        let payload = b"complete payload".repeat(1024);
+        std::fs::write(&temp, &payload).expect("seed the temp");
+
+        let result = publish_via_link(
+            &temp,
+            &target,
+            "published.png",
+            |from, to| std::fs::hard_link(from, to),
+            |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "the indexer holds the temp file",
+                ))
+            },
+        );
+
+        assert!(
+            result.is_ok(),
+            "a published file must not be failed by temp cleanup, got {result:?}"
+        );
+        assert_eq!(
+            std::fs::read(&target).expect("read target"),
+            payload,
+            "the published target must hold the complete payload"
+        );
+        assert!(
+            temp.exists(),
+            "the hidden temp must remain when the unlink is refused"
+        );
+        std::fs::remove_file(&temp).expect("clean up the temp");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_windows_test_volume_supports_hard_links() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let temp = dir.path().join("link-source.bin");
+        let target = dir.path().join("link-target.bin");
+        std::fs::write(&temp, b"probe").expect("seed the link source");
+
+        std::fs::hard_link(&temp, &target).expect(
+            "the Windows test volume must be NTFS so the atomic suite exercises the link path",
+        );
+
+        assert_eq!(
+            std::fs::read(&target).expect("read the link target"),
+            b"probe",
+            "the hard link must share the source's bytes"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_case_only_target_is_already_taken_at_the_link_site() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let existing = dir.path().join("Taken.PNG");
+        std::fs::write(&existing, b"original bytes").expect("seed the taken name");
+        let temp = dir.path().join("case-source.bin");
+        std::fs::write(&temp, b"replacement").expect("seed the link source");
+
+        let err = std::fs::hard_link(&temp, dir.path().join("taken.png"))
+            .expect_err("a case-only sibling must collide at the link site");
+
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::AlreadyExists,
+            "NTFS must refuse the case-only name with AlreadyExists, got {err:?}"
+        );
+        assert_eq!(
+            std::fs::read(&existing).expect("read the taken name"),
+            b"original bytes",
+            "the seeded file must keep its bytes"
+        );
+    }
+
     #[test]
     fn output_relative_rejects_escaping_paths() {
         for escaping in ["../x.png", "a/../../x.png", "/absolute/x.png"] {
