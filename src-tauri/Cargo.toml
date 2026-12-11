@@ -36,6 +36,9 @@ base64 = "0.22"
 kamadak-exif = "0.6"
 tauri-plugin-single-instance = "2"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+
 # The HEIC wrapper is consumed from the vendored fork, never from crates.io: its
 # build script is replaced so the codec artifact is resolved from the committed
 # manifest and checksum-verified. See src-tauri/vendor/heif-rs/VENDORED.md.

@@ -7,6 +7,7 @@ mod metadata;
 mod scan;
 mod settings;
 mod single_instance;
+mod startup;
 
 #[cfg(test)]
 mod backend_integration;
@@ -199,6 +200,8 @@ fn take_pending_paths(app: AppHandle) -> Vec<String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    startup::require_webview2();
     tauri::Builder::default()
         // Registered first: a second process must be stopped before the rest
         // of setup runs. Its paths resolve against the launching process's cwd.
