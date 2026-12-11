@@ -183,7 +183,30 @@ mod tests {
     }
 
     const LIB_RS: &str = include_str!("lib.rs");
+    const SINGLE_INSTANCE_RS: &str = include_str!("single_instance.rs");
     const CARGO_TOML: &str = include_str!("../Cargo.toml");
+
+    fn matching_brace(source: &str, open: usize) -> usize {
+        assert_eq!(
+            &source[open..open + 1],
+            "{",
+            "matching_brace must start at an opening brace"
+        );
+        let mut depth = 0usize;
+        for (offset, ch) in source[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return open + offset;
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unbalanced braces from byte {open}");
+    }
 
     #[test]
     fn startup_paths_takes_argv_as_os_strings() {
@@ -237,6 +260,69 @@ mod tests {
         assert!(
             rest[..end].contains("take_pending_paths"),
             "take_pending_paths must be registered in generate_handler!"
+        );
+    }
+
+    #[test]
+    fn a_second_launch_requests_a_raise_even_without_paths() {
+        let callback = LIB_RS
+            .find("tauri_plugin_single_instance::init")
+            .expect("the single-instance callback is registered");
+        let callback_tail = &LIB_RS[callback..];
+        let callback_end = callback_tail
+            .find("}))")
+            .expect("the single-instance callback is closed");
+
+        let guard = "if !paths.is_empty() {";
+        let guard_open = callback_tail
+            .find(guard)
+            .expect("the callback guards pending paths behind `if !paths.is_empty()`")
+            + guard.len()
+            - 1;
+        let guard_close = matching_brace(callback_tail, guard_open);
+
+        assert!(
+            guard_close < callback_end,
+            "the `if !paths.is_empty()` block must close inside the callback"
+        );
+        assert!(
+            callback_tail[guard_open..=guard_close].contains("push_pending"),
+            "push_pending must run inside the `if !paths.is_empty()` block: \
+             only a launch that carried real paths buffers them"
+        );
+        assert!(
+            callback_tail[guard_close + 1..callback_end].contains("activate_main_window"),
+            "activate_main_window must run after the `if !paths.is_empty()` block, \
+             so every second-instance event requests a raise, even with no paths"
+        );
+    }
+
+    #[test]
+    fn a_refused_raise_cannot_abort_the_handoff() {
+        let function = SINGLE_INSTANCE_RS
+            .find("pub(crate) fn activate_main_window")
+            .expect("activate_main_window is defined in this file");
+        let body_end = function
+            + SINGLE_INSTANCE_RS[function..]
+                .find("#[cfg(test)]")
+                .expect("the test module follows the production code");
+        let body = &SINGLE_INSTANCE_RS[function..body_end];
+
+        let show = body
+            .find("let _ = window.show();")
+            .expect("activate_main_window must `let _ = window.show();`");
+        let unminimize = body
+            .find("let _ = window.unminimize();")
+            .expect("activate_main_window must `let _ = window.unminimize();`");
+        let focus = body
+            .find("let _ = window.set_focus();")
+            .expect("activate_main_window must `let _ = window.set_focus();`");
+
+        assert!(
+            show < unminimize && unminimize < focus,
+            "activate_main_window must show, then unminimize, then focus the window, \
+             discarding each result with `let _ =`: a refused compositor raise must \
+             not abort the second-launch handoff"
         );
     }
 }
