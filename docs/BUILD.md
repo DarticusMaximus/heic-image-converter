@@ -664,19 +664,19 @@ The pins live in `scripts/appimage/pins.env`:
 | Pin | Value |
 |---|---|
 | base image | `ubuntu@sha256:168a88cc…c391` (24.04.5 LTS, glibc 2.39) |
-| Rust | `1.100.1` |
+| Rust | `1.100.1`, installed from `rustup-init` `1.29.3` verified against `RUSTUP_INIT_SHA256` before it runs |
 | Node | `v22.23.5`, verified against `NODE_SHA256` before it is unpacked |
+| WebKitGTK | `2.52.6`, asserted against `WEBKIT2GTK_VERSION` in the running container |
+| apt set | each named component pinned by `name=version` in `APT_PACKAGES` |
 | `libclang-dev` | in the build image; the `heif-rs` build script needs it for bindgen |
 
-The image tag is `heic-appimage-build:<first 12 hex of the base digest>`, which
-is `heic-appimage-build:168a88cc61bd` for this pin. The tag is derived from the
-base digest alone and the image is rebuilt only when that tag is absent, so a
-Dockerfile edit on its own changes nothing — the next run silently reuses the
-old image. Remove the tag first:
-
-```bash
-docker rmi heic-appimage-build:168a88cc61bd
-```
+The image tag is a content key over the base digest, `scripts/appimage/Dockerfile`,
+and `scripts/appimage/pins.env` — `heic-appimage-build:<first 12 hex of that
+hash>`, currently `heic-appimage-build:497da38a7313`. Editing any of the three
+changes the tag, so the next run builds a new image instead of reusing a stale
+one. Every run also compares the container's rustc, Node, and WebKitGTK versions
+to the pins before the long build and exits `51` on a mismatch. There is no
+manual `docker rmi` step.
 
 ### The gate
 
@@ -939,7 +939,7 @@ exception. It does not need root to mount, `libfuse2`, or an
 The clean image is a second Dockerfile on the same pinned digest:
 
 ```
-scripts/appimage/clean-box.Dockerfile   # heic-appimage-clean:168a88cc61bd
+scripts/appimage/clean-box.Dockerfile   # heic-appimage-clean:f49defd4eae3 (content-keyed)
 ```
 
 It installs `--no-install-recommends ubuntu-desktop-minimal fuse3 xvfb xdotool
@@ -979,12 +979,13 @@ profile stays in place, AppArmor is untouched, and
 ### Repeatable, not bit-identical
 
 The bundler downloads `linuxdeploy` and the AppImage output plugin at build time
-and Tauri pins neither; apt floats within 24.04. Two runs from the same pinned
-base, Rust, Node, and committed tree therefore produce an equivalent artifact,
-not the same bytes. The record names what actually ran — the `HEAD` SHA, the base
-digest, the tool versions, the runtime commit, and the downloaded tools'
-SHA-256 — so a moved toolchain is visible instead of silent. A changed hash is
-not by itself a failure; an unexplained change is.
+and Tauri pins neither; the apt set is pinned by version, but those two bundler
+tools are not. Two runs from the same pinned
+base, Rust, Node, apt set, and committed tree therefore produce an equivalent
+artifact, not the same bytes. The record names what actually ran — the `HEAD`
+SHA, the base digest, the tool versions, the runtime commit, and the downloaded
+tools' SHA-256 — so a moved toolchain is visible instead of silent. A changed
+hash is not by itself a failure; an unexplained change is.
 
 ### Do not hand out a host build
 

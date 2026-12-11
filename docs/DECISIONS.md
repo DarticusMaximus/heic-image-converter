@@ -859,12 +859,16 @@ is not a fair launch test.
 Node `v22.23.5` verified against its checksum, and `libclang-dev` for the
 `heif-rs` bindgen step:
 
-- **Build image** `heic-appimage-build:168a88cc61bd` — the Linux build
-  dependencies, Rust, and Node; the artifact is built from `HEAD` with `git
-  archive` and the gate refuses a dirty tree.
-- **Clean-box image** `heic-appimage-clean:168a88cc61bd` — the same digest plus
+- **Build image** `heic-appimage-build:497da38a7313` — the Linux build
+  dependencies, Rust, and Node; the tag is a content key over the base digest,
+  the Dockerfile, and `pins.env`, and the artifact is built from `HEAD` with
+  `git archive` while the gate refuses a dirty tree. Every run asserts the
+  container's rustc, Node, and WebKitGTK versions against `pins.env`.
+- **Clean-box image** `heic-appimage-clean:f49defd4eae3` — the same digest plus
   `ubuntu-desktop-minimal fuse3 xvfb xdotool fonts-dejavu-core`, no app package,
-  and `tester` (uid 1000, no sudo group). The stock desktop metapackage is the
+  and `tester` (uid 1000, no sudo group). Its tag is likewise a content key, over
+  the base digest, the clean Dockerfile, and the injection shim. The stock desktop
+  metapackage is the
   definition of "supported": it supplies GTK, WebKit, fontconfig, freetype, EGL,
   and X11, which is exactly what a real 24.04 install has.
 - **`fuse3` is a documented prerequisite**, not an assumption. The clean run
@@ -882,10 +886,13 @@ read, and runs a selftest over committed `readelf` captures on every check.
 in that order. It is not part of `all` and has no CI job, because it needs a
 container engine, the network, and about 12 GiB of scratch space. The artifact is
 repeatable from the pins and the committed tree, not bit-identical: `linuxdeploy`
-and the AppImage output plugin are downloaded by the bundler and unpinned, and
-apt floats within 24.04, so the run records the tool versions and hashes that
-actually produced the bytes. The image tag is keyed on the base digest only, so a
-Dockerfile change needs `docker rmi` before it takes effect. A host build is a
+and the AppImage output plugin are downloaded by the bundler and unpinned, so the
+run records the tool versions and hashes that actually produced the bytes. The
+build image tag is a content key over the base digest, the Dockerfile, and
+`pins.env`, so editing any of them forces a rebuild instead of silently reusing a
+stale image; `rustup-init` is verified against a committed SHA-256, the named apt
+components are installed at pinned versions, and every run checks the container's
+toolchain against the pins. A host build is a
 smoke test at best and is never handed out. The notice assertion (feature 04,
 D28), the network capture (feature 03, D27), and the production CSP split
 (feature 05, D29) have since landed; this decision covers the floor, the

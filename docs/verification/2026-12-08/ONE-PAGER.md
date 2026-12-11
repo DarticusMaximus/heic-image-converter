@@ -13,10 +13,10 @@ Earlier measurements in this file ran against earlier artifacts: the footprint
 was measured on the Task 3 artifact built at `3dca2ed` (SHA-256 `1030527e…`,
 84,953,592 bytes), and each cold-read round used the artifact rebuilt at that
 round's page commit. Those sections are labelled as earlier artifacts and kept
-as history. The final artifact built from `ab681c7` is
-`heic-image-converter-0.1.0-x86_64.AppImage`, 84,957,688 bytes, SHA-256
-`5cd441f154d5f59618cb30287110f9cf429355cbdbeda2e1d903cb1c97960a73`; the
-"Recorded run" section immediately below is the record of that artifact.
+as history. The artifact recorded in the Task 9 run below was built from
+`ab681c7` and has SHA-256
+`5cd441f154d5f59618cb30287110f9cf429355cbdbeda2e1d903cb1c97960a73`; it is now
+superseded by the re-recorded artifact in the next section.
 
 Values recorded by this run are copied from the scratch capture under
 `/tmp/opencode/f06-task9/` (outside the repository) or re-read from the tree;
@@ -28,7 +28,37 @@ one `bundle.linux.appimage.files` map entry, `check_one_pager` in
 `scripts/appimage/check.sh`, the call to the content check from the trust gate,
 three doc pointers, one decision (D31), and this evidence.
 
-## Recorded run (Task 9, HEAD `ab681c7`)
+## Re-recorded artifact (2026-12-10, feature 09 Task 11)
+
+The hardening feature rebuilt and re-certified the artifact from the clean
+certified tree at `HEAD`
+`c17740b1f78b34e879eaf20e8dbe410c74f0021c`. This section carries the current
+artifact identity and gate results; the Task 9 and Task 4 command transcripts
+later in this file remain the observations of those runs, and were not re-run by
+Task 11.
+
+| Gate | Result |
+|---|---|
+| `scripts/ci.sh trust` | **PASS** (exit 0) — 4 committed archives, 9 extracted libraries; one-pager 8 sections / 130 lines / 936 words / **4 shell blocks** |
+| `scripts/ci.sh frontend` | **PASS** (exit 0) — Vitest 6 files / **157 tests passed**; `tsc && vite build` transformed 35 modules |
+| `scripts/ci.sh rust` | **PASS** (exit 0) — `cargo fmt --check` clean; **406 tests, 401 passed, 0 failed, 5 ignored** |
+| `CI_OFFLINE_DIR=… scripts/ci.sh offline` | **PASS** (exit 0) — `unshare -rn`, 401 passed / 5 ignored |
+| `CI_PACKAGE_DIR=… scripts/ci.sh package` | **PASS** (exit 0) — build from `HEAD`, artifact checks, sealed clean run, parser selftest, injected control |
+
+| Field | Value |
+|---|---|
+| Certified HEAD | `c17740b1f78b34e879eaf20e8dbe410c74f0021c` |
+| Artifact SHA-256 | `565ddbcebaf08904e2325aca74e0bcae8e29b227e80a132600ec777bc11733b1` |
+| Size | 84,957,688 bytes |
+| Build image | `heic-appimage-build:497da38a7313` (content-keyed; id `sha256:7d9db171eb08804ada28b1b604db2eaca673b51b27f80248647548dbec544978`) |
+| Bundled one-pager | present, `one-pager: present, byte-identical to HEAD`; SHA-256 `dc1ca22e5d249d3cbcb5d384594cb8ece9663c34029d36e9a80665e159b55d61`, unchanged from Task 9 |
+| Artifact check | `check.sh` PASS — notices 8 files, `licences: 8 files, 372 rust + 5 npm`, `csp: production x2, dev x1 embedded, no dev origins`, 176 ELFs, ceiling `GLIBC_2.39` |
+
+The page and its bundled bytes are unchanged, so the Task 9 command transcripts
+below still describe the page's behavior; what changed is the artifact's bytes
+and the build image's content key.
+
+## Recorded run (Task 9, HEAD `ab681c7` — historical)
 
 ### The four gates
 
@@ -112,7 +142,7 @@ existing clean image `heic-appimage-clean:f49defd4eae3` (id
 the pinned base digest
 `sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391`.
 
-### The final artifact
+### The Task 9 final artifact (historical)
 
 | Field | Value |
 |---|---|
@@ -838,10 +868,11 @@ Scratch, outside the repository, deleted with the machine's temp space:
 ## Commands the page shows, with observed results (feature 06, Tasks 4 and 9)
 
 Every command in `IT-ONE-PAGER.md` was run twice: first against the Task 4
-artifact (built at `3dca2ed`, before the one-pager was bundled), and again — the
-record that counts for this evidence — against the final artifact rebuilt from
-`ab681c7`. The final artifact's results come first; the earlier run is kept
-below, labelled, so the history stays visible.
+artifact (built at `3dca2ed`, before the one-pager was bundled), and again, as
+the Task 9 record, against the artifact rebuilt from `ab681c7`. The Task 9
+results come first; the earlier run is kept below, labelled, so the history
+stays visible. Task 11 rebuilt the artifact again but did not re-run these
+commands; the page bytes are unchanged.
 
 There are four `sh` blocks and six command lines: the `chmod` and launch pair,
 the extract-and-run fallback, the `sha256sum` check, and the extract plus `ls`
@@ -850,7 +881,7 @@ the two GUI launches run inside the existing clean image
 `heic-appimage-clean:f49defd4eae3` with Xvfb, the same mechanics
 `scripts/appimage/clean-run.sh` uses.
 
-### The final artifact (Task 9, HEAD `ab681c7`)
+### The Task 9 artifact (historical, HEAD `ab681c7`)
 
 The delivery directory is scratch, outside the repository:
 
