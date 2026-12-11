@@ -5,34 +5,23 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update \
-    && apt-get install -y \
-        libwebkit2gtk-4.1-dev \
-        libappindicator3-dev \
-        librsvg2-dev \
-        patchelf \
-        libgtk-3-dev \
-        libsoup-3.0-dev \
-        libclang-dev \
-        build-essential \
-        pkg-config \
-        libssl-dev \
-        curl \
-        ca-certificates \
-        file \
-        xz-utils \
-        git \
-    && rm -rf /var/lib/apt/lists/*
-
 COPY pins.env /opt/appimage/pins.env
+
+RUN . /opt/appimage/pins.env \
+    && apt-get update \
+    && apt-get install -y ${APT_PACKAGES} \
+    && rm -rf /var/lib/apt/lists/*
 
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     PATH=/usr/local/cargo/bin:/opt/node/bin:$PATH
 
 RUN . /opt/appimage/pins.env \
-    && curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
-        | sh -s -- -y --no-modify-path --profile minimal --default-toolchain "${RUST_VERSION}" \
+    && curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/rustup-init "${RUSTUP_INIT_URL}" \
+    && echo "${RUSTUP_INIT_SHA256}  /tmp/rustup-init" | sha256sum -c - \
+    && chmod +x /tmp/rustup-init \
+    && /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain "${RUST_VERSION}" \
+    && rm /tmp/rustup-init \
     && chmod -R a+w "${RUSTUP_HOME}" "${CARGO_HOME}" \
     && rustc --version \
     && cargo --version
