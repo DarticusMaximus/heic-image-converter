@@ -35,6 +35,12 @@ Subcommands:
             CI_PACKAGE_DIR picks the workspace and needs about 12 GiB free; it must be
             outside the repository. Refuses a dirty tree: the artifact is built from HEAD
             only
+  package-windows
+            Windows-only (Git Bash or MSYS2 on Windows). Build the x64 release exe from a clean
+            HEAD, require it under src-tauri/target/release/ with no unexpected DLL beside it
+            (WebView2Loader.dll is accepted if the build emits it), then print the exe path and
+            size, the certified HEAD, rustc and node versions, and the import table when
+            llvm-readobj is available. Needs npm ci first. Not part of `all`
   all       Run trust, then frontend, then rust, then build; stop at the first failure
 
 Options:
@@ -201,6 +207,30 @@ package() {
   echo "network control: the injected call was detected"
 
   echo "package gate: PASS (artifact: $artifact)"
+}
+
+package_windows() {
+  echo "==> Windows portable zip gate"
+
+  local uname_s
+  uname_s="$(uname -s)"
+  case "$uname_s" in
+    MINGW* | MSYS* | CYGWIN*) ;;
+    *)
+      die "package-windows: this gate is Windows-only (uname -s is '$uname_s'); run it from Git Bash or MSYS2 on Windows"
+      ;;
+  esac
+
+  local shell_cmd=""
+  if command -v pwsh >/dev/null 2>&1; then
+    shell_cmd="pwsh"
+  elif command -v powershell >/dev/null 2>&1; then
+    shell_cmd="powershell"
+  else
+    die "package-windows: neither pwsh nor powershell is on PATH; install PowerShell 7 (pwsh) or use Windows PowerShell (powershell)"
+  fi
+
+  "$shell_cmd" -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/windows/package.ps1
 }
 
 # State for the offline gate's EXIT trap. Both live at script scope because a trap
@@ -395,6 +425,9 @@ case "${1-}" in
     ;;
   package)
     package
+    ;;
+  package-windows)
+    package_windows
     ;;
   offline)
     offline

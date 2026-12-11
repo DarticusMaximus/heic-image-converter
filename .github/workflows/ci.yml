@@ -94,6 +94,46 @@ jobs:
       - name: Codec trust gate after the test build
         run: ./scripts/ci.sh trust
 
+  windows-package:
+    name: Windows portable zip
+    runs-on: windows-latest
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # Same reason as the rust job: the vendored heif-rs build script runs
+      # bindgen and loads libclang at build time. The hosted image installs
+      # LLVM under C:/Program Files but leaves it off the Git Bash PATH.
+      - name: Point bindgen at libclang
+        if: runner.os == 'Windows'
+        run: |
+          if [ -d "/c/Program Files/LLVM/bin" ] || [ -d "C:/Program Files/LLVM/bin" ]; then
+            echo "LIBCLANG_PATH=C:/Program Files/LLVM/bin" >> "$GITHUB_ENV"
+          fi
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Codec trust gate
+        run: ./scripts/ci.sh trust
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Windows package gate
+        run: ./scripts/ci.sh package-windows
+
   build:
     name: Release build
     runs-on: ubuntu-24.04
