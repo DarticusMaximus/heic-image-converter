@@ -15,9 +15,16 @@ concurrency:
 
 jobs:
   frontend:
-    name: Frontend
-    runs-on: ubuntu-24.04
+    name: Frontend (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v7
 
@@ -33,13 +40,23 @@ jobs:
         run: ./scripts/ci.sh frontend
 
   rust:
-    name: Rust
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    # A first Windows run has no rust-cache entry, so MSVC compiles the whole
+    # tree cold; 40 minutes does not cover that plus the test suite.
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v7
 
       - name: Install Linux dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev \
@@ -48,6 +65,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
+
+      # The vendored heif-rs build script runs bindgen, which loads libclang at
+      # build time. The hosted image installs LLVM under C:/Program Files but
+      # leaves it off the Git Bash PATH, so bindgen stops with "Unable to find
+      # libclang" before anything compiles.
+      - name: Point bindgen at libclang
+        if: runner.os == 'Windows'
+        run: |
+          if [ -d "/c/Program Files/LLVM/bin" ] || [ -d "C:/Program Files/LLVM/bin" ]; then
+            echo "LIBCLANG_PATH=C:/Program Files/LLVM/bin" >> "$GITHUB_ENV"
+          fi
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -58,6 +86,13 @@ jobs:
 
       - name: Rust gate (formatting and tests)
         run: ./scripts/ci.sh rust
+
+      # Deliberately the second run: the one above sees a cold target with no
+      # extracted codec, and the test build just extracted it. This run walks
+      # the extraction path, which is where a CRLF checkout or a CRLF Python
+      # row would hide.
+      - name: Codec trust gate after the test build
+        run: ./scripts/ci.sh trust
 
   build:
     name: Release build
