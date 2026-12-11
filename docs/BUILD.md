@@ -18,7 +18,8 @@
   toolchain is enough on Linux and macOS; Windows needs the MSVC build tools).
 - **Bash** — `scripts/ci.sh` and `scripts/heif-artifacts.sh` run on the bash 3.2
   that ships as macOS's `/bin/bash` as well as on newer bash; no Homebrew bash is
-  required.
+  required. On Windows they run under Git Bash; see
+  [Windows build](#windows-build).
 
 Linux (Arch, as used for development):
 
@@ -40,8 +41,11 @@ sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev \
   xdg-desktop-portal xdg-desktop-portal-gtk zenity
 ```
 
-Windows: WebView2 (present on current Windows 10/11), Visual Studio Build
-Tools with the C++ workload. macOS: Xcode command line tools.
+Windows: Windows 10/11 x64, the Microsoft Edge WebView2 Evergreen Runtime, the
+Microsoft Visual C++ 2015–2022 Redistributable (x64), Visual Studio Build Tools
+with the C++ workload and the Windows SDK, and Git Bash for the gates. macOS:
+Xcode command line tools. The full Windows list is in
+[Windows build](#windows-build).
 
 ## The codec artifact
 
@@ -293,6 +297,7 @@ scripts/ci.sh rust       # cargo fmt --check, then cargo test --locked (in src-t
 scripts/ci.sh build      # npm run tauri -- build --no-bundle -- --locked
 scripts/ci.sh offline    # clone HEAD and prove the Rust gate with no route to the network (not part of `all`)
 scripts/ci.sh package    # build the distributable AppImage from HEAD in a pinned 24.04 image, check it, launch it with the network removed, and prove the no-network runtime (not part of `all`)
+scripts/ci.sh package-windows  # Windows only: build the release exe and write the portable zip to src-tauri/target/windows/ (not part of `all`)
 scripts/ci.sh all        # trust, then frontend, then rust, then build; stops at the first failure
 ```
 
@@ -340,6 +345,12 @@ The gate inventory, and where each one runs:
   of `all` and has no CI job; see
   [The distributable AppImage](#the-distributable-appimage) and
   [No-network proof](#no-network-proof).
+- **Windows package** — `scripts/ci.sh package-windows` runs on Windows under Git
+  Bash or MSYS2 only. It builds the release exe from a clean `HEAD`, generates
+  the Windows dependency inventory, stages the exe and nine documents, writes the
+  zip and its `.sha256` to `src-tauri/target/windows/`, and extracts the zip it
+  wrote to re-hash every file. It is not part of `all` and runs in CI's
+  `Windows portable zip` job; see [Windows build](#windows-build).
 
 What the trust gate asserts is deliberately narrow: it owns the committed
 archives' bytes, the extracted libraries and `include/` trees, the bindings
@@ -418,8 +429,10 @@ What that proves and what it does not:
   workflow ran once on 2026-11-17 at `972c3d9`; that run exercised the old
   workflow only.
 - The release build took 236 s cold locally and 6 m 16 s on the hosted runner.
-  The Rust job's cold 22 m 32 s is about 56 % of its 40-minute timeout, so both
-  timeouts stand. Watch the Rust margin if the suite grows.
+  The Rust job's cold 22 m 32 s used 56 % of the limit then in force; both jobs
+  sat inside their limits. The Rust limit has since been raised for the cold
+  Windows compile (see [Cross-platform builds](#cross-platform-builds)), so its
+  margin is wider now, not narrower. Watch it if the suite grows.
 
 ### The trust gate's deliberate breaks
 
@@ -622,6 +635,10 @@ src-tauri/target/release/bundle/appimage/HEIC Image Converter_*.AppImage  # ~105
 
 The AppImage is large because it bundles the GTK/WebKit support libraries it
 needs to run on systems without them. The deb/rpm rely on system packages.
+
+The Windows deliverable is not a bundle: `scripts/ci.sh package-windows` builds
+the release exe with `--no-bundle` and writes the portable zip and its hash; see
+[Windows build](#windows-build).
 
 That host-built AppImage is not the distributable one: it carries this host's
 glibc floor. See [The distributable AppImage](#the-distributable-appimage).
@@ -1161,20 +1178,178 @@ summaries, the parser selftest, and the tracing accommodation.
 `docs/verification/2026-12-08/NETWORK-trace.txt` is the exact trace the audit
 parsed.
 
+## Windows build
+
+The Windows deliverable is a portable zip: the x64 release exe and its licence
+paperwork in one folder, no installer, no signing, run by an ordinary user.
+Cross-compiling it from Linux is not practical (WebView2, the Windows SDK, and
+the MSVC linker), so it is built and gated on Windows.
+
+### Windows prerequisites
+
+- Windows 10 or 11, x64. arm64 is not built.
+- The Microsoft Edge WebView2 Evergreen Runtime. The app does not assume it is
+  present: a machine without it gets a dialog naming the runtime and the
+  Microsoft install link, and the app exits before a window exists. The decision
+  and the copy are unit-tested; the dialog itself is not automated.
+- The Microsoft Visual C++ 2015–2022 Redistributable (x64). The exe links the
+  dynamic MSVC CRT, so the runtime has to be on the machine. The zip does not
+  carry it; see
+  [Why the VC++ Redistributable is required](#why-the-vc-redistributable-is-required).
+- Visual Studio Build Tools with the C++ workload and the Windows SDK, for the
+  MSVC linker and the runtime libraries the codec archive links against.
+- Node 20.19+ or 22.12+ and Rust 1.90+ (the same versions as
+  [Prerequisites](#prerequisites)).
+- LLVM, so `libclang.dll` is available, or `LIBCLANG_PATH` pointing at a
+  directory that holds it. The vendored `heif-rs` build script runs bindgen,
+  which loads libclang at build time. The hosted Windows image installs LLVM
+  under `C:/Program Files/LLVM` but leaves it off the Git Bash PATH, so the
+  `Rust (windows-latest)` and `Windows portable zip` jobs export
+  `LIBCLANG_PATH` when that directory exists.
+- Git Bash, which is the shell `scripts/ci.sh` and the packaging gate run under.
+  Not WSL (a different filesystem and PATH) and not PowerShell (a different
+  shell). PowerShell is only the child that runs
+  `scripts/windows/package.ps1`; the gate picks `pwsh` first, then
+  `powershell`.
+
+### Build and package
+
+From a clean checkout, in Git Bash:
+
+```bash
+npm ci
+./scripts/ci.sh package-windows
+```
+
+`npm ci` comes first because the gate installs nothing, and the release build
+runs `npm run tauri -- build --no-bundle -- --locked`. The tree must be clean:
+the artifact is built from `HEAD`, and a staged or untracked file would either
+be packed by accident or silently left out. Commit or stash first.
+
+`package-windows` is Windows-only and refuses a shell whose `uname -s` is not
+`MINGW*`, `MSYS*`, or `CYGWIN*`. It generates the Windows dependency inventory
+with `scripts/appimage/dependencies.sh --write-target x86_64-pc-windows-msvc`
+into a throwaway directory (the committed inventory describes the Linux build),
+hashes `IT-ONE-PAGER.md` with `sha256sum` in bash so the hash is taken over the
+page's bytes rather than through PowerShell's text encoding, and runs
+`scripts/windows/package.ps1 -Inventory <path> -OnePagerSha256 <hex>`.
+
+The gate refuses, naming what is wrong:
+
+- a working tree that is not clean;
+- a `src-tauri/Cargo.toml` version that does not equal the `version` in
+  `src-tauri/tauri.conf.json`;
+- a release directory with no `heic-image-converter.exe`, or with any `.dll`
+  other than `WebView2Loader.dll`;
+- an inventory whose header does not name `x86_64-pc-windows-msvc`;
+- a staged set with a missing or extra file, or an `IT-ONE-PAGER.md` whose
+  SHA-256 is not the one the caller passed;
+- a zip that does not round-trip or whose entry names are not portable: not one
+  top-level folder, a different relative-path set, a different SHA-256 for any
+  file, an exe without the `MZ` header, a one-pager hash that changed after
+  extraction, or an entry name that uses backslashes instead of forward slashes.
+
+### The artifact
+
+The run leaves two files and nothing else:
+
+```
+src-tauri/target/windows/heic-image-converter-<version>-windows-x64.zip
+src-tauri/target/windows/heic-image-converter-<version>-windows-x64.zip.sha256
+```
+
+`<version>` is the `Cargo.toml` package version. The zip has one top-level
+folder, `heic-image-converter-<version>-windows-x64/`, holding
+`heic-image-converter.exe`, `LICENSE`, `THIRD-PARTY-NOTICES.md`,
+`THIRD-PARTY-DEPENDENCIES.md` (generated for the Windows target),
+`IT-ONE-PAGER.md`, and
+`licenses/{README.md,SHA256SUMS,Apache-2.0.txt,GPL-2.0.txt,LGPL-3.0.txt}`.
+The directory is emptied before each run and checked afterwards, so nothing from
+an earlier run survives. The one-pager inside the zip is still the Linux page
+("This build is Linux x86-64") until feature 03 adds the Windows section; the
+gate copies the committed page byte for byte rather than rewriting it.
+
+The `.sha256` is one line in `sha256sum -c` format. Run the check from that
+directory, because the line names the file rather than a path:
+
+```bash
+cd src-tauri/target/windows
+sha256sum -c ./*.sha256
+```
+
+### Why the VC++ Redistributable is required
+
+The committed Windows codec archive was built against the dynamic MSVC runtime:
+`lib/heif.lib` in `src-tauri/vendor/heif-bundles/bundle_windows_x64.zip` carries
+`/FAILIFMISMATCH:"RuntimeLibrary=MD_DynamicRelease"` and
+`/DEFAULTLIB:"msvcprt"`. Tauri 2.12 defaults `build.windows.staticVCRuntime` to
+`true`, which links the static CRT, and the link then fails with
+`LNK2038: mismatch detected for 'RuntimeLibrary'`. The project sets
+`"build": { "windows": { "staticVCRuntime": false } }` in
+`src-tauri/tauri.conf.json` instead (D32), and the exe that comes out needs the
+Microsoft Visual C++ 2015–2022 Redistributable (x64) on the machine.
+
+The zip does not ship the runtime. The gate does not assume it is installed:
+feature 03's live run is the check on the target machine, and an absent runtime
+is a finding for a remediation feature rather than a silent sidecar.
+
+### Why no WebView2Loader.dll
+
+MSVC links the WebView2 loader statically (`webview2-com-sys` pulls
+`WebView2LoaderStatic`), so the release build emits one exe and no
+`WebView2Loader.dll`. The gate tolerates the DLL only because a future
+`webview2-com` change could emit it: if it appears, it is staged beside the exe
+so the package keeps working. Any other `.dll` in the release directory fails
+the gate.
+
+### Windows CI jobs
+
+Windows runs in three jobs, none of them advisory:
+
+- `Frontend (windows-latest)` runs `npm ci` and `./scripts/ci.sh frontend` —
+  `npm test`, then `npm run build`.
+- `Rust (windows-latest)` runs `./scripts/ci.sh trust`, `./scripts/ci.sh rust`
+  (`cargo fmt --check`, then `cargo test --locked`), then `./scripts/ci.sh trust`
+  again. The second trust run is deliberate: the first sees a cold `target`,
+  and the test build extracts the codec, so the second walks the extraction path
+  where a CRLF checkout or a CRLF Python row would hide. Its timeout is sized for
+  that first run: with no rust-cache entry, MSVC compiles the whole tree cold.
+- `Windows portable zip` runs `./scripts/ci.sh trust`, `npm ci`, and
+  `./scripts/ci.sh package-windows`, then uploads the zip and its `.sha256` as
+  the `windows-portable-zip` artifact.
+
+None carries `continue-on-error` and none has an `if:` that skips it on a pull
+request, so a Windows failure fails the pull request. The first
+`Rust (windows-latest)` run is expected to surface platform failures — settings
+under `%APPDATA%`, publish and no-clobber on NTFS, the second-launch handoff —
+and those belong to feature 02. Anything that stops the job from running at all
+(line endings, the Python probe, libclang) is fixed in this stage's first
+feature.
+
 ## Cross-platform builds
 
 Cross-compiling Tauri from Linux is not practical (WebView2, platform SDKs,
 signing). Use the GitHub Actions workflow:
 
-- `.github/workflows/ci.yml` — four independent jobs on `ubuntu-24.04` with no
-  `needs` between them, so one failure does not hide the others. `frontend`
-  (unit tests and production build, 10 min) and `build` (release build with
-  `--no-bundle` and `--locked`, 60 min) are as before, except that `build` runs
+- `.github/workflows/ci.yml` — five jobs with no `needs` between them, so one
+  failure does not hide the others. `frontend` and `rust` are two-OS matrices
+  over `ubuntu-24.04` and `windows-latest` (`fail-fast: false`), named
+  `Frontend (<os>)` and `Rust (<os>)`. `frontend` runs `npm ci` and
+  `./scripts/ci.sh frontend` — `npm test`, then `npm run build` — in 10 minutes.
+  `rust` runs `./scripts/ci.sh trust` before and after `./scripts/ci.sh rust`.
+  The job allows 60 minutes on both legs, raised from 40 because a first Windows
+  run compiles the whole tree cold with no rust-cache entry. The second trust
+  run walks the codec extraction the test build just created.
+  On Windows `rust` and `windows-package` export `LIBCLANG_PATH` when
+  `C:/Program Files/LLVM/bin` exists, because the vendored `heif-rs` build script
+  needs libclang. `windows-package` (`Windows portable zip`, 75 minutes) runs the
+  trust gate, `npm ci`, and `./scripts/ci.sh package-windows`, then uploads the
+  zip and its `.sha256`; see [Windows build](#windows-build). `build` (release
+  build with `--no-bundle` and `--locked`, 60 min) stays Linux-only and runs
   `./scripts/ci.sh trust` after the cache restore and before `npm ci`, so a
-  poisoned cache fails before the install. `rust` runs `./scripts/ci.sh trust`
-  after the cache restore, then `./scripts/ci.sh rust` (40 min). Each job holds
-  its own dependencies and delegates the work to `./scripts/ci.sh <gate>`.
-  `offline` (75 min) is new: it runs only when
+  poisoned cache fails before the install. Each job holds its own dependencies
+  and delegates the work to `./scripts/ci.sh <gate>`. `offline` (75 min) is new:
+  it runs only when
   `if: github.event_name != 'pull_request'` — pushes to `main` and manual
   dispatch — because it pays for a cold debug build in a throwaway clone and
   needs a relaxed user-namespace knob that must never apply to untrusted PR
@@ -1192,8 +1367,10 @@ signing). Use the GitHub Actions workflow:
   `CARGO_NET_OFFLINE=true` cannot resolve a single crate. The fetch runs outside
   the sandbox and only fills `$CARGO_HOME` with what the lock already records;
   the gate still builds with no network. The trust gate therefore runs on every
-  pull request in two jobs; the offline property is proven off pull requests
-  only. Two hosted runs are recorded on 2026-11-19: run
+  pull request in three jobs — each `rust` leg runs it before and after its
+  tests, and `build` and `windows-package` run it before their gates — while the
+  offline property is proven off pull requests only. Two hosted runs are recorded
+  on 2026-11-19: run
   [44587086777](https://github.com/DarticusMaximus/heic-image-converter/actions/runs/44587086777)
   caught `offline` failing on a cold registry cache, before any compile, which the
   warm step fixes. The rerun,

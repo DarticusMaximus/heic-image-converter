@@ -1256,6 +1256,90 @@ change for a legitimate rebuild.
 
 ---
 
+## D32 — The Windows exe links the dynamic MSVC CRT
+
+**Context.** The committed Windows codec archive is the one prebuilt artifact
+this product does not build itself, and it was built against the dynamic MSVC
+runtime: `lib/heif.lib` inside
+`src-tauri/vendor/heif-bundles/bundle_windows_x64.zip` carries
+`/FAILIFMISMATCH:"RuntimeLibrary=MD_DynamicRelease"` and
+`/DEFAULTLIB:"msvcprt"`, so its objects expect the DLL runtime and name the C++
+runtime library. Tauri 2.12 defaults `build.windows.staticVCRuntime` to `true`,
+which links `libcmt`/`libvcruntime` and the static C++ runtime; linking the
+archive into that build fails with
+`LNK2038: mismatch detected for 'RuntimeLibrary'`. The only alternative to the
+dynamic CRT is rebuilding libheif, libde265, and x265 from source, which is a
+product non-goal (D30's position on the codec stack is unchanged).
+
+**Decision.** Set `"build": { "windows": { "staticVCRuntime": false } }` in
+`src-tauri/tauri.conf.json` and ship the exe linked against the dynamic CRT. The
+PM accepted this on 2026-12-11, with the runtime requirement below.
+
+**Consequences.** The exe needs the Microsoft Visual C++ 2015–2022
+Redistributable (x64) on the machine, and the portable zip does not ship it:
+shipping the runtime is a product non-goal, and a copy beside the exe would also
+be a redistribution decision this alpha has not made. Feature 03's live run is
+where the university machine is checked for it; an absent runtime is a finding
+for a remediation feature, not a silent sidecar. The Windows dependency inventory
+excludes the runtime, because the repository does not ship it. No conversion, UI,
+settings, metadata, or IPC behavior changes; this is one build setting and the
+prerequisite it creates.
+
+**Alternatives.** Rebuild the codec stack with a static CRT (a product
+non-goal and a new supply chain); ship the redistributable's DLLs in the zip
+(rejected: an unrecorded redistribution and a duplicate runtime); keep Tauri's
+default and let the link fail (no artifact at all); switch the Windows target to
+MinGW to match a different archive (rejected: MSVC is the supported Tauri
+Windows toolchain and the archive is MSVC).
+
+**Revisit if.** A rebuilt codec archive is committed with a static CRT, at which
+point `staticVCRuntime` can return to Tauri's default and the prerequisite
+disappears; or feature 03 finds the runtime missing on the target machine, which
+reopens this as a remediation feature.
+
+---
+
+## D33 — The Windows zip's entry names are written, not inherited from the host
+
+**Context.** Feature 01's spec said to zip the staged folder with
+`Compress-Archive` so the archive has one top-level folder. `Compress-Archive`
+takes each entry name's separator from the host: on Windows PowerShell 7 that is
+`/`, and on Windows PowerShell 5.1 it is `\`. A 5.1-built archive therefore
+carries entries like
+`heic-image-converter-0.1.0-windows-x64\licenses\GPL-2.0.txt`, and an extractor
+that splits entry names only on `/` sees one flat file name, so "one top-level
+folder" holds only on the host that wrote it. The gate has to work on a plain
+Windows build machine, which may have only Windows PowerShell 5.1, so inheriting
+the separator would either make the archive's shape host-dependent or force the
+gate to refuse 5.1.
+
+**Decision.** `scripts/windows/package.ps1` writes the archive entry by entry
+with `System.IO.Compression`, prefixing each relative path with the stage
+folder's leaf name and replacing `\` with `/`. Those assemblies are already
+present on 5.1 (`Add-Type -AssemblyName System.IO.Compression` and
+`System.IO.Compression.FileSystem`), so this adds no dependency. The gate then
+asserts that no entry name contains a backslash, extracts the zip it wrote, and
+re-hashes every file against the stage.
+
+**Consequences.** The archive has the same entry names under Windows PowerShell
+5.1 and 7, and "one top-level folder" is true on any extractor. The cost is
+about forty lines of archive code in the gate instead of one cmdlet call,
+exercised on every `package-windows` run by the separator assertion and the
+round-trip check.
+
+**Alternatives.** Keep `Compress-Archive` and refuse Windows PowerShell 5.1
+(rejected: the gate is meant to run on a plain Windows build machine);
+keep it and post-process the entry names (there is no supported way to rename
+entries without rewriting the archive anyway); ship the wrong-shaped zip and
+tell readers to use `Expand-Archive` (rejected: the artifact leaves the machine
+and must not depend on one extractor).
+
+**Revisit if.** Windows PowerShell 5.1 is dropped as a supported host and
+`Compress-Archive`'s output is proven forward-slash on the only host left, or
+the packaging gate moves to a tool that owns entry naming.
+
+---
+
 ## Open questions for the PM
 
 1. ~~Is metadata preservation a feature or a non-goal? (Affects D8 and the
