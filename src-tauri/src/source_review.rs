@@ -922,3 +922,89 @@ fn alpha_licence_position_is_recorded() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// S14: the notice does not claim the vendored recipe is still absent
+// ---------------------------------------------------------------------------
+
+/// Phrases that assert the repository lacks a file or text. The recipe is
+/// committed, so one of these used about the recipe or patch has to carry a
+/// review-time qualifier rather than read as the current state.
+const ABSENCE_CLAIMS: [&str; 7] = [
+    "does not carry",
+    "does not contain",
+    "not carried",
+    "is not supplied",
+    "are not supplied",
+    "does not supply",
+    "missing",
+];
+
+/// Markers that place an absence claim at review time or otherwise date it, so
+/// "the recipe was missing when this review was written" is allowed while "the
+/// repository does not carry the recipe" is not.
+const REVIEW_TIME_QUALIFIERS: [&str; 8] = [
+    "at review time",
+    "when this review was written",
+    "review-time",
+    "has since",
+    "did not carry",
+    "was missing",
+    "were missing",
+    "2026-",
+];
+
+fn names_recipe_or_patch(sentence: &str) -> bool {
+    sentence.contains("recipe") || sentence.contains("patch")
+}
+
+#[test]
+fn notice_does_not_claim_the_vendored_recipe_is_absent() {
+    let notice = read_repo_file("THIRD-PARTY-NOTICES.md");
+
+    let mut offenders = Vec::new();
+    for sentence in section_sentences(&notice) {
+        let lower = sentence.to_ascii_lowercase();
+        if !names_recipe_or_patch(&lower) {
+            continue;
+        }
+        if !ABSENCE_CLAIMS.iter().any(|claim| lower.contains(claim)) {
+            continue;
+        }
+        let qualified = REVIEW_TIME_QUALIFIERS
+            .iter()
+            .any(|qualifier| lower.contains(qualifier));
+        if !qualified {
+            offenders.push(sentence);
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "THIRD-PARTY-NOTICES.md asserts the recipe or patch is absent without \
+         marking the sentence as the review-time position; the recipe is vendored \
+         now. Offending sentence(s): {offenders:#?}"
+    );
+
+    // Both sections must state the current position, so a deletion cannot make
+    // the notice pass by saying nothing.
+    let section4 = level_two_body(&notice, "## 4. Modified codecs");
+    let section6 = level_two_body(&notice, "## 6. Not covered here");
+    let flat4 = section_sentences(section4).join(". ");
+    let flat6 = section_sentences(section6).join(". ");
+    assert!(
+        flat4.contains("At review time"),
+        "THIRD-PARTY-NOTICES.md §4 must mark the absence claim as the review-time position"
+    );
+    for (label, section) in [("§4", flat4.as_str()), ("§6", flat6.as_str())] {
+        for needle in [
+            "src-tauri/vendor/heif-bundles/recipe/",
+            "vcpkg baseline",
+            "reproduce the committed archive",
+        ] {
+            assert!(
+                section.contains(needle),
+                "THIRD-PARTY-NOTICES.md {label} must state `{needle}`"
+            );
+        }
+    }
+}

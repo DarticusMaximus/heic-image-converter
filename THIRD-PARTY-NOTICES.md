@@ -104,24 +104,23 @@ libde265 and x265. The symbol inventory in
 `docs/verification/2026-11-19/source-review/archive-inventory.txt` §7 records
 the prefixed symbols against the preserved public exports.
 
-**This repository does not carry that patch or the archive's build recipe.**
-`src-tauri/vendor/heif-rs/VENDORED.md` documents the Rust wrapper fork and its
-build-script changes; it does not contain, and has never contained, the C/C++
-changes applied to produce the static library. A redistributor therefore cannot
-fully satisfy section 3 from this repository alone. The missing input is the
-`binaries-heif` build recipe or the symbol-renaming patch for the whole archive
-— the one that produces the `heifrs_` renaming across libheif, libde265, and
-x265 — for the pinned release.
+**At review time, this repository did not carry that patch or the archive's
+build recipe.** `src-tauri/vendor/heif-rs/VENDORED.md` documents the Rust wrapper
+fork and its build-script changes; it does not contain, and has never contained,
+the C/C++ changes applied to produce the static library. A redistributor
+therefore cannot fully satisfy section 3 from this repository alone. The input
+missing at review time was the `binaries-heif` build recipe or the
+symbol-renaming patch for the whole archive — the one that produces the
+`heifrs_` renaming across libheif, libde265, and x265 — for the pinned release.
 
-The recipe that was missing when this review was written has since been located
-and vendored as reference text at
+The upstream recipe has since been located and vendored as reference text at
 `src-tauri/vendor/heif-bundles/recipe/`. That is a narrower gap, not a solved
-one: the recipe builds from vcpkg with no recorded baseline, so it does not yet
-reproduce the committed archive, and the corresponding library sources still do
-not travel with the binary. The alpha's written acceptance of the remaining gap
-is recorded in §7, and the obligations stay open for any public release. The
-vendored copy is reference text: no build, CI workflow, or Tauri configuration
-reads, fetches, or executes it.
+one: with no vcpkg baseline recorded, the recipe does not reproduce the committed
+archive, and the corresponding library sources still do not travel with the
+binary. The alpha's written acceptance of the remaining gap is recorded in §7,
+and the obligations stay open for any public release. The vendored copy is
+reference text: no build, CI workflow, or Tauri configuration reads, fetches, or
+executes it.
 
 ## 5. Where the exact bytes come from
 
@@ -161,8 +160,10 @@ under `/usr/share/doc/heic-image-converter/`; the packaging check compares each
 one byte-for-byte with the committed file. That makes the set visible to whoever
 receives the artifact, but it is not full redistribution compliance on its own:
 the source, relink, and modification duties in section 3 still apply, and the
-missing codec build recipe and symbol-renaming patch described in section 4 are
-not supplied here.
+codec build recipe and symbol-renaming patch described in section 4 are vendored
+at `src-tauri/vendor/heif-bundles/recipe/` as reference text but do not reproduce
+the committed archive, because no vcpkg baseline is recorded; the library
+sources do not travel here.
 
 ## 7. Alpha licence position (2026-12-08)
 
