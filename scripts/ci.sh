@@ -255,6 +255,41 @@ package_windows() {
 
     "$shell_cmd" -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/windows/package.ps1 \
       -Inventory "$inventory" -OnePagerSha256 "$one_pager_sha256"
+
+    # Verify the finished zip, not the staged tree: this is the artefact a user
+    # unzips. package.ps1 guarantees exactly one zip after a successful run;
+    # assert it anyway so a stale or extra file cannot make this check describe
+    # the wrong archive.
+    local zip_count=0 artifact_zip=""
+    local candidate
+    for candidate in src-tauri/target/windows/*.zip; do
+      [[ -e "$candidate" ]] || continue
+      zip_count=$((zip_count + 1))
+      artifact_zip="$candidate"
+    done
+    [[ "$zip_count" -eq 1 ]] \
+      || die "package-windows: expected exactly one zip in src-tauri/target/windows, found $zip_count"
+
+    local artifact_dir="$workspace/artifact"
+    mkdir -p "$artifact_dir"
+    if command -v unzip >/dev/null 2>&1; then
+      unzip -q "$artifact_zip" -d "$artifact_dir"
+    else
+      "$shell_cmd" -NoLogo -NoProfile -Command \
+        "Expand-Archive -LiteralPath '$artifact_zip' -DestinationPath '$artifact_dir' -Force"
+    fi
+
+    local top_dirs
+    top_dirs=("$artifact_dir"/*/)
+    [[ "${#top_dirs[@]}" -eq 1 ]] \
+      || die "package-windows: the extracted artifact has ${#top_dirs[@]} top-level folders; expected 1"
+
+    local sums_out
+    if ! sums_out="$( cd "${top_dirs[0]}" && sha256sum -c licenses/SHA256SUMS 2>&1 )"; then
+      printf '%s\n' "$sums_out" >&2
+      die "package-windows: licenses/SHA256SUMS inside $artifact_zip does not verify; the licence paperwork in the artifact is not the bytes the sums describe"
+    fi
+    echo "artifact licence sums: verified ($artifact_zip)"
   )
 }
 

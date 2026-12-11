@@ -25,3 +25,11 @@ src-tauri/vendor/heif-bundles/*.zip binary
 *.md text eol=lf
 *.ps1 text eol=lf
 src-tauri/Cargo.lock text eol=lf
+
+# The licence paperwork ships in the Windows zip beside licenses/SHA256SUMS,
+# whose hashes are over the LF bytes. Git for Windows would otherwise check the
+# files out as CRLF, and the sums would fail beside the files they describe.
+# *.md already covers licenses/README.md; this rule is for the .txt files,
+# SHA256SUMS, and LICENSE itself.
+LICENSE text eol=lf
+licenses/* text eol=lf

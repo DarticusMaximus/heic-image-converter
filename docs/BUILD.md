@@ -1247,7 +1247,9 @@ The gate refuses, naming what is wrong:
 - a zip that does not round-trip or whose entry names are not portable: not one
   top-level folder, a different relative-path set, a different SHA-256 for any
   file, an exe without the `MZ` header, a one-pager hash that changed after
-  extraction, or an entry name that uses backslashes instead of forward slashes.
+  extraction, or an entry name that uses backslashes instead of forward slashes;
+- a zip whose `licenses/SHA256SUMS` does not verify after extraction, so the
+  licence paperwork inside the artifact is not the bytes the sums describe.
 
 ### The artifact
 
@@ -1265,9 +1267,12 @@ folder, `heic-image-converter-<version>-windows-x64/`, holding
 `IT-ONE-PAGER.md`, and
 `licenses/{README.md,SHA256SUMS,Apache-2.0.txt,GPL-2.0.txt,LGPL-3.0.txt}`.
 The directory is emptied before each run and checked afterwards, so nothing from
-an earlier run survives. The one-pager inside the zip is still the Linux page
-("This build is Linux x86-64") until feature 03 adds the Windows section; the
-gate copies the committed page byte for byte rather than rewriting it.
+an earlier run survives. The gate also runs `sha256sum -c licenses/SHA256SUMS`
+inside the extracted zip, so the licence checksums are verified in the artifact
+rather than only copied into it. The one-pager inside the zip is still the
+Linux page ("This build is Linux x86-64") until feature 03 adds the Windows
+section; the gate copies the committed page byte for byte rather than rewriting
+it.
 
 The `.sha256` is one line in `sha256sum -c` format. Run the check from that
 directory, because the line names the file rather than a path:
