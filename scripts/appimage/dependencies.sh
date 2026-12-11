@@ -56,7 +56,7 @@ write_inventory() {
   metadata_file="$work/cargo-metadata.json"
   npm_ls_file="$work/npm-ls.json"
 
-  if ! ( cd -- "$repo_root/src-tauri" && cargo tree --locked --target "$triple" -e normal --prefix none ) >"$tree_file"; then
+  if ! ( cd -- "$repo_root/src-tauri" && cargo tree --color never --locked --target "$triple" -e normal --prefix none ) >"$tree_file"; then
     die "dependencies: cargo tree failed in src-tauri"
   fi
   if ! ( cd -- "$repo_root/src-tauri" && cargo metadata --locked --format-version 1 ) >"$metadata_file"; then
