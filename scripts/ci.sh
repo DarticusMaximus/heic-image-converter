@@ -37,10 +37,15 @@ Subcommands:
             only
   package-windows
             Windows-only (Git Bash or MSYS2 on Windows). Build the x64 release exe from a clean
-            HEAD, require it under src-tauri/target/release/ with no unexpected DLL beside it
-            (WebView2Loader.dll is accepted if the build emits it), then print the exe path and
-            size, the certified HEAD, rustc and node versions, and the import table when
-            llvm-readobj is available. Needs npm ci first. Not part of `all`
+            HEAD, generate the Windows dependency inventory into a throwaway workspace, then
+            stage the exe and nine documents (LICENSE, THIRD-PARTY-NOTICES.md, the generated
+            inventory, IT-ONE-PAGER.md, and the five files under licenses/) into
+            src-tauri/target/windows/heic-image-converter-<version>-windows-x64/ and verify that
+            the staged set is exactly the expected files, including the one-pager's SHA-256. An
+            unexpected DLL beside the exe fails; WebView2Loader.dll is staged when the build
+            emits it so the package stays runnable. Needs npm ci first. Not part of `all`. The
+            zip archive and its .sha256 under src-tauri/target/windows/ are not written yet;
+            they follow in the next stage of this gate
   all       Run trust, then frontend, then rust, then build; stop at the first failure
 
 Options:
@@ -230,7 +235,26 @@ package_windows() {
     die "package-windows: neither pwsh nor powershell is on PATH; install PowerShell 7 (pwsh) or use Windows PowerShell (powershell)"
   fi
 
-  "$shell_cmd" -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/windows/package.ps1
+  # The workspace lives and dies inside one subshell: this script's EXIT trap
+  # already belongs to the offline gate, and a second script-scope `trap ... EXIT`
+  # would replace it. The subshell's trap removes the workspace on success and
+  # on failure alike.
+  (
+    workspace="$(mktemp -d "${TMPDIR:-/tmp}/heic-windows.XXXXXX")"
+    trap 'rm -rf -- "$workspace"' EXIT
+    inventory="$workspace/inventory.md"
+
+    echo "==> Windows dependency inventory"
+    scripts/appimage/dependencies.sh --write-target x86_64-pc-windows-msvc "$inventory"
+
+    one_pager_sha256="$(sha256sum IT-ONE-PAGER.md | awk '{ print $1 }')"
+    [[ "$one_pager_sha256" =~ ^[0-9a-fA-F]{64}$ ]] \
+      || die "package-windows: sha256sum produced no 64-hex one-pager hash (got '$one_pager_sha256')"
+    echo "one-pager SHA-256: $one_pager_sha256"
+
+    "$shell_cmd" -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/windows/package.ps1 \
+      -Inventory "$inventory" -OnePagerSha256 "$one_pager_sha256"
+  )
 }
 
 # State for the offline gate's EXIT trap. Both live at script scope because a trap
