@@ -22,9 +22,11 @@
 #   4. no banned pattern: a 64-hex digest, a versioned artifact filename,
 #      `sudo`, a sandbox-disabling instruction, or a placeholder `Contact:`
 #   5. every relative repository path cited in backticks exists on disk
-#   6. every fenced `sh` block passes `bash -n`; every fence starts in column 0,
-#      every fence is closed, and the number of `sh` fences seen equals the
-#      number of blocks handed to `bash -n`
+#   6. every shell block (info string sh, bash, shell, zsh, dash, or ksh)
+#      passes `bash -n`; every fence starts in column 0, a line closes a fence
+#      only with at least the opening backtick count and nothing but spaces or
+#      tabs after it, and the number of shell fences seen equals the number of
+#      blocks handed to `bash -n`
 #   7. the notices file carries exactly one `Alpha position:` line, and the
 #      page carries that line whole
 #   8. on success, print the summary line
@@ -81,12 +83,17 @@ repository paths, fenced `sh` blocks, and the notices' `Alpha position:` line.
   --notices <path>  Read the `Alpha position:` line from this file instead of
                     THIRD-PARTY-NOTICES.md at the repository root
   --selftest        Write a minimal page and notices file that satisfy the rules
-                    in a temp directory, prove the pair passes, then prove nine
-                    mutations fail by rule name: a removed heading, a ninth
-                    `## ` section, a removed required phrase, an added `sudo`
-                    line, a page one line over the cap, a missing or mismatched
-                    `Alpha position:` line, a backticked path that does not
-                    exist, an indented fence, and an unterminated `sh` fence
+                    in a temp directory, prove the pair passes, then prove
+                    sixteen mutations behave as named: a removed heading, a
+                    ninth `## ` section, a removed required phrase, an added
+                    `sudo` line, a page one line over the cap, a missing or
+                    mismatched `Alpha position:` line, a backticked path that
+                    does not exist, an indented fence, an unterminated shell
+                    fence, a fence-looking line inside a block, `sh extra`,
+                    `bash`, and `SH` language aliases, and an unterminated
+                    non-shell fence must fail by rule name; a closing fence with
+                    trailing spaces, and a four-backtick close of a
+                    three-backtick block, must still pass
   -h, --help        Show this help and exit
 
 The check reads committed text only; it needs no artifact and no network.
@@ -220,15 +227,38 @@ check_shell_blocks() {
   # to three leading spaces as a valid fence and four or more as an indented
   # code block; in every case a renderer shows code this script did not parse,
   # so an indented fence is a page defect rather than a block to skip. The open
-  # fence is tracked so a block that never closes fails at EOF naming the line
-  # it opened on, and the count of `sh` fences seen is compared with the blocks
-  # actually handed to `bash -n`.
+  # fence is tracked (language and backtick count) so a block that never closes
+  # fails at EOF naming the line it opened on, and so a line starting with
+  # backticks only closes when it carries at least as many backticks as the
+  # opening fence and nothing but spaces or tabs after them. Shell languages are
+  # sh, bash, shell, zsh, dash, and ksh, taken from the first word of the info
+  # string and lowercased; anything else is prose. The count of shell fences
+  # seen is compared with the blocks actually handed to `bash -n`.
   if ! awk -v outdir="$tmp" '
     function defect(rule, lineno, detail) {
       printf "ERROR\t%s\t%d\t%s\n", rule, lineno, detail
       errors = 1
     }
-    BEGIN { inblock = 0; lang = ""; start = 0; blockpath = "" }
+    function tick_count(s,   n) {
+      n = 0
+      while (substr(s, n + 1, 1) == "`") n++
+      return n
+    }
+    function closes_fence(s, ticks,   n) {
+      n = tick_count(s)
+      if (n < ticks) return 0
+      return (substr(s, n + 1) ~ /^[ \t]*$/)
+    }
+    function info_word(s,   w) {
+      sub(/^[ \t]+/, "", s)
+      w = s
+      sub(/[ \t].*$/, "", w)
+      return tolower(w)
+    }
+    function is_shell(word) {
+      return (word == "sh" || word == "bash" || word == "shell" || word == "zsh" || word == "dash" || word == "ksh")
+    }
+    BEGIN { inblock = 0; lang = ""; isshell = 0; start = 0; fence_ticks = 3; blockpath = "" }
     {
       if (!inblock) {
         if ($0 ~ /^[[:space:]]+```/) {
@@ -238,10 +268,10 @@ check_shell_blocks() {
         if ($0 ~ /^```/) {
           inblock = 1
           start = NR
-          lang = $0
-          sub(/^```/, "", lang)
-          gsub(/^[[:space:]]+|[[:space:]]+$/, "", lang)
-          if (lang == "sh") {
+          fence_ticks = tick_count($0)
+          lang = info_word(substr($0, fence_ticks + 1))
+          isshell = is_shell(lang)
+          if (isshell) {
             printf "FENCE\t%d\n", NR
             blockpath = outdir "/block-" NR ".sh"
             printf "" > blockpath
@@ -254,18 +284,20 @@ check_shell_blocks() {
         defect("fence indent", NR, "an indented fence while the fence opened at line " start " is still open; fenced blocks must start in column 0")
         next
       }
-      if ($0 ~ /^```/) {
-        if (lang == "sh") {
+      if (closes_fence($0, fence_ticks)) {
+        if (isshell) {
           close(blockpath)
           printf "BLOCK\t%d\t%s\n", start, blockpath
         }
         inblock = 0
         lang = ""
+        isshell = 0
         start = 0
+        fence_ticks = 3
         blockpath = ""
         next
       }
-      if (lang == "sh") {
+      if (isshell) {
         print $0 > blockpath
       }
     }
@@ -295,7 +327,7 @@ check_shell_blocks() {
         if (( parse_status != 0 )); then
           detail="$(awk 'NF { print; exit }' <<<"$detail")"
           rm -rf -- "$tmp"
-          fail "shell block" "$label has a fenced sh block starting at line $arg1 that bash -n cannot parse${detail:+: $detail}"
+          fail "shell block" "$label has a fenced shell block starting at line $arg1 that bash -n cannot parse${detail:+: $detail}"
         fi
         ;;
       FENCE)
@@ -307,7 +339,7 @@ check_shell_blocks() {
   rm -rf -- "$tmp"
 
   if (( sh_fences != count )); then
-    fail "shell block count" "$label has $sh_fences fenced sh blocks but $count reached bash -n; refusing to certify a page with a skipped block"
+    fail "shell block count" "$label has $sh_fences fenced shell blocks but $count reached bash -n; refusing to certify a page with a skipped block"
   fi
 
   SHELL_BLOCK_COUNT=$count
@@ -471,6 +503,41 @@ NOTICES
   awk '/^```$/ { next } { print }' \
     "$dir/page.md" >"$dir/unterminated-fence.md"
 
+  awk '
+    /^sha256sum --version$/ {
+      print "echo harmless"
+      print "```sh"
+      print "this is not valid shell (("
+      next
+    }
+    { print }
+  ' "$dir/page.md" >"$dir/backticks-in-block.md"
+
+  local entry name fence
+  local -a language_mutations=(
+    'sh-extra:```sh extra'
+    'bash:```bash'
+    'upper-SH:```SH'
+  )
+  for entry in "${language_mutations[@]}"; do
+    name=${entry%%:*}
+    fence=${entry#*:}
+    awk -v open="$fence" '
+      /^```sh$/ { print open; next }
+      /^sha256sum --version$/ { print "this is not valid shell (("; next }
+      { print }
+    ' "$dir/page.md" >"$dir/$name.md"
+  done
+
+  awk '/^```$/ { print "```   "; next } { print }' \
+    "$dir/page.md" >"$dir/closing-trailing-spaces.md"
+
+  awk '/^```$/ { print "````"; next } { print }' \
+    "$dir/page.md" >"$dir/closing-four-backticks.md"
+
+  awk '{ print } END { print "```text" }' \
+    "$dir/page.md" >"$dir/unclosed-text-fence.md"
+
   local cases=0
 
   observed_for() {
@@ -538,6 +605,13 @@ NOTICES
   run_case missing-path 'fail(rule=repository path)' "$dir/missing-path.md"
   run_case indented-fence 'fail(rule=fence indent)' "$dir/indented-fence.md"
   run_case unterminated-fence 'fail(rule=unterminated fence)' "$dir/unterminated-fence.md"
+  run_case backticks-in-block 'fail(rule=shell block)' "$dir/backticks-in-block.md"
+  run_case sh-extra 'fail(rule=shell block)' "$dir/sh-extra.md"
+  run_case bash 'fail(rule=shell block)' "$dir/bash.md"
+  run_case upper-SH 'fail(rule=shell block)' "$dir/upper-SH.md"
+  run_case closing-trailing-spaces pass "$dir/closing-trailing-spaces.md"
+  run_case closing-four-backticks pass "$dir/closing-four-backticks.md"
+  run_case unclosed-text-fence 'fail(rule=unterminated fence)' "$dir/unclosed-text-fence.md"
 
   printf 'selftest: %s cases passed\n' "$cases"
   echo "selftest: PASS"
