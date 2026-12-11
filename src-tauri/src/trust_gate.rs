@@ -77,34 +77,60 @@ fn is_commented_out(line: &str) -> bool {
     line.trim_start().starts_with('#')
 }
 
-#[test]
-fn ci_runs_the_trust_gate_before_the_rust_and_build_gates() {
-    let workflow = read_repo_file(".github/workflows/ci.yml");
+/// Every line index in `lines` containing `needle`, ignoring lines that are
+/// commented out, in file order. The `rust` job runs the gate twice and where
+/// the second run sits relative to the test build is the point, so these checks
+/// need all the invocations, not just the first.
+fn line_indices(lines: &[&str], needle: &str) -> Vec<usize> {
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| !is_commented_out(line) && line.contains(needle))
+        .map(|(index, _)| index)
+        .collect()
+}
 
-    let trust_runs = workflow
-        .lines()
-        .filter(|line| !is_commented_out(line))
-        .filter(|line| line.contains("./scripts/ci.sh trust"))
-        .count();
-    assert_eq!(
-        trust_runs, 2,
-        "ci.yml must run ./scripts/ci.sh trust exactly twice (the `rust` and `build` jobs); found {trust_runs}"
-    );
+#[test]
+fn ci_runs_the_trust_gate_around_each_building_gate() {
+    let workflow = read_repo_file(".github/workflows/ci.yml");
 
     for (job, gate) in [
         ("rust", "./scripts/ci.sh rust"),
         ("build", "./scripts/ci.sh build"),
     ] {
         let lines = job_lines(&workflow, job);
-        let trust = line_index(&lines, "./scripts/ci.sh trust")
-            .unwrap_or_else(|| panic!("the `{job}` job has no step running ./scripts/ci.sh trust"));
+        let trust = line_indices(&lines, "./scripts/ci.sh trust");
+        assert!(
+            !trust.is_empty(),
+            "the `{job}` job has no step running ./scripts/ci.sh trust"
+        );
         let gate_line = line_index(&lines, gate)
             .unwrap_or_else(|| panic!("the `{job}` job has no step running {gate}"));
         assert!(
-            trust < gate_line,
-            "the `{job}` job runs {gate} before ./scripts/ci.sh trust; the trust gate must come first"
+            trust[0] < gate_line,
+            "the `{job}` job runs {gate} before ./scripts/ci.sh trust; the trust gate must come first, so a poisoned tree fails before the build starts"
         );
     }
+
+    let rust = job_lines(&workflow, "rust");
+    let trust = line_indices(&rust, "./scripts/ci.sh trust");
+    let gate = line_index(&rust, "./scripts/ci.sh rust")
+        .unwrap_or_else(|| panic!("the `rust` job has no step running ./scripts/ci.sh rust"));
+    assert_eq!(
+        trust.len(),
+        2,
+        "the `rust` job must run ./scripts/ci.sh trust exactly twice — once before `./scripts/ci.sh rust` and once after it; found {}",
+        trust.len()
+    );
+    // The second run is deliberate: the first walks a cold `target`, the test
+    // build then extracts the codec, and the second run walks that extraction —
+    // the path a CRLF checkout breaks. Two runs on the same side of the tests
+    // would still count as two while proving none of it.
+    assert!(
+        trust[0] < gate && gate < trust[1],
+        "the `rust` job must run ./scripts/ci.sh trust both before and after `./scripts/ci.sh rust`; found trust runs at lines {:?} and the rust gate at line {gate}, so the second run does not walk the codec extraction the test build created",
+        trust.iter().map(|index| index + 1).collect::<Vec<_>>()
+    );
 }
 
 #[test]
