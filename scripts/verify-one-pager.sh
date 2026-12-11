@@ -22,7 +22,9 @@
 #   4. no banned pattern: a 64-hex digest, a versioned artifact filename,
 #      `sudo`, a sandbox-disabling instruction, or a placeholder `Contact:`
 #   5. every relative repository path cited in backticks exists on disk
-#   6. every fenced `sh` block passes `bash -n`
+#   6. every fenced `sh` block passes `bash -n`; every fence starts in column 0,
+#      every fence is closed, and the number of `sh` fences seen equals the
+#      number of blocks handed to `bash -n`
 #   7. the notices file carries exactly one `Alpha position:` line, and the
 #      page carries that line whole
 #   8. on success, print the summary line
@@ -79,12 +81,12 @@ repository paths, fenced `sh` blocks, and the notices' `Alpha position:` line.
   --notices <path>  Read the `Alpha position:` line from this file instead of
                     THIRD-PARTY-NOTICES.md at the repository root
   --selftest        Write a minimal page and notices file that satisfy the rules
-                    in a temp directory, prove the pair passes, then prove seven
+                    in a temp directory, prove the pair passes, then prove nine
                     mutations fail by rule name: a removed heading, a ninth
                     `## ` section, a removed required phrase, an added `sudo`
                     line, a page one line over the cap, a missing or mismatched
-                    `Alpha position:` line, and a backticked path that does not
-                    exist
+                    `Alpha position:` line, a backticked path that does not
+                    exist, an indented fence, and an unterminated `sh` fence
   -h, --help        Show this help and exit
 
 The check reads committed text only; it needs no artifact and no network.
@@ -209,51 +211,105 @@ SHELL_BLOCK_COUNT=0
 
 check_shell_blocks() {
   local file=$1 label=$2
-  local tmp start block count=0 detail parse_status
+  local tmp list kind arg1 arg2 count=0 sh_fences=0 parse_status detail
 
   tmp="$(mktemp -d "${TMPDIR:-/tmp}/verify-one-pager.XXXXXX")"
+  list="$tmp/blocks.list"
 
-  while IFS=$'\t' read -r start block; do
-    [[ -z "$start" ]] && continue
-    count=$((count + 1))
-    parse_status=0
-    detail="$(bash -n "$block" 2>&1)" || parse_status=$?
-    if (( parse_status != 0 )); then
-      detail="$(awk 'NF { print; exit }' <<<"$detail")"
-      rm -rf -- "$tmp"
-      fail "shell block" "$label has a fenced sh block starting at line $start that bash -n cannot parse${detail:+: $detail}"
-    fi
-  done < <(awk -v outdir="$tmp" '
-    /^```/ {
-      if (inblock) {
+  # A fence line is deliberately allowed only in column 0. Markdown treats one
+  # to three leading spaces as a valid fence and four or more as an indented
+  # code block; in every case a renderer shows code this script did not parse,
+  # so an indented fence is a page defect rather than a block to skip. The open
+  # fence is tracked so a block that never closes fails at EOF naming the line
+  # it opened on, and the count of `sh` fences seen is compared with the blocks
+  # actually handed to `bash -n`.
+  if ! awk -v outdir="$tmp" '
+    function defect(rule, lineno, detail) {
+      printf "ERROR\t%s\t%d\t%s\n", rule, lineno, detail
+      errors = 1
+    }
+    BEGIN { inblock = 0; lang = ""; start = 0; blockpath = "" }
+    {
+      if (!inblock) {
+        if ($0 ~ /^[[:space:]]+```/) {
+          defect("fence indent", NR, "an indented fence; fenced blocks must start in column 0")
+          next
+        }
+        if ($0 ~ /^```/) {
+          inblock = 1
+          start = NR
+          lang = $0
+          sub(/^```/, "", lang)
+          gsub(/^[[:space:]]+|[[:space:]]+$/, "", lang)
+          if (lang == "sh") {
+            printf "FENCE\t%d\n", NR
+            blockpath = outdir "/block-" NR ".sh"
+            printf "" > blockpath
+          }
+          next
+        }
+        next
+      }
+      if ($0 ~ /^[[:space:]]+```/) {
+        defect("fence indent", NR, "an indented fence while the fence opened at line " start " is still open; fenced blocks must start in column 0")
+        next
+      }
+      if ($0 ~ /^```/) {
         if (lang == "sh") {
           close(blockpath)
-          printf "%d\t%s\n", start, blockpath
+          printf "BLOCK\t%d\t%s\n", start, blockpath
         }
         inblock = 0
         lang = ""
+        start = 0
         blockpath = ""
         next
       }
-      inblock = 1
-      start = NR
-      lang = $0
-      sub(/^```/, "", lang)
-      gsub(/^[[:space:]]+|[[:space:]]+$/, "", lang)
       if (lang == "sh") {
-        blockpath = outdir "/block-" NR ".sh"
-        printf "" > blockpath
-      }
-      next
-    }
-    {
-      if (inblock && lang == "sh") {
         print $0 > blockpath
       }
     }
-  ' "$file")
+    END {
+      if (inblock) {
+        described = (lang == "" ? "fence" : "`" lang "` fence")
+        defect("unterminated fence", start, described " opened here is never closed")
+      }
+      exit errors ? 1 : 0
+    }
+  ' "$file" >"$list"; then
+    while IFS=$'\t' read -r kind arg1 arg2 detail; do
+      [[ "$kind" == "ERROR" ]] || continue
+      rm -rf -- "$tmp"
+      fail "$arg1" "$label: line $arg2: $detail"
+    done <"$list"
+    rm -rf -- "$tmp"
+    fail "shell block" "$label fence extraction failed without naming a rule"
+  fi
+
+  while IFS=$'\t' read -r kind arg1 arg2; do
+    case "$kind" in
+      BLOCK)
+        count=$((count + 1))
+        parse_status=0
+        detail="$(bash -n "$arg2" 2>&1)" || parse_status=$?
+        if (( parse_status != 0 )); then
+          detail="$(awk 'NF { print; exit }' <<<"$detail")"
+          rm -rf -- "$tmp"
+          fail "shell block" "$label has a fenced sh block starting at line $arg1 that bash -n cannot parse${detail:+: $detail}"
+        fi
+        ;;
+      FENCE)
+        sh_fences=$((sh_fences + 1))
+        ;;
+    esac
+  done <"$list"
 
   rm -rf -- "$tmp"
+
+  if (( sh_fences != count )); then
+    fail "shell block count" "$label has $sh_fences fenced sh blocks but $count reached bash -n; refusing to certify a page with a skipped block"
+  fi
+
   SHELL_BLOCK_COUNT=$count
 }
 
@@ -403,6 +459,18 @@ NOTICES
     printf '\nThis page cites `docs/this-path-does-not-exist.md` for detail.\n'
   } >"$dir/missing-path.md"
 
+  awk '
+    /^```sh$/ {
+      print " ```sh"
+      print "this is not valid shell (("
+      next
+    }
+    { print }
+  ' "$dir/page.md" >"$dir/indented-fence.md"
+
+  awk '/^```$/ { next } { print }' \
+    "$dir/page.md" >"$dir/unterminated-fence.md"
+
   local cases=0
 
   observed_for() {
@@ -468,6 +536,8 @@ NOTICES
   run_case over-cap 'fail(rule=line cap)' "$dir/over-cap.md"
   run_licence_case
   run_case missing-path 'fail(rule=repository path)' "$dir/missing-path.md"
+  run_case indented-fence 'fail(rule=fence indent)' "$dir/indented-fence.md"
+  run_case unterminated-fence 'fail(rule=unterminated fence)' "$dir/unterminated-fence.md"
 
   printf 'selftest: %s cases passed\n' "$cases"
   echo "selftest: PASS"
