@@ -2981,6 +2981,19 @@ mod tests {
             marker_before
         );
 
+        // Windows `std::fs::copy` preserves mtime, so prove the rewrite by
+        // content: corrupt the copies and require the rebuild to restore them.
+        let first_name = first.files[0]
+            .path
+            .file_name()
+            .expect("the first batch file has a name")
+            .to_os_string();
+        let first_batch_200 = first.batch_200_dir.join(&first_name);
+        let original_batch = std::fs::read(&first.files[0].path).expect("original batch file");
+        let original_batch_200 = std::fs::read(&first_batch_200).expect("original batch-200 file");
+        std::fs::write(&first.files[0].path, b"tampered").expect("tamper with the batch file");
+        std::fs::write(&first_batch_200, b"tampered-200").expect("tamper with the batch-200 file");
+
         // Disagree with the marker: the batches are rebuilt from the masters.
         let mut marker: serde_json::Value =
             serde_json::from_str(&String::from_utf8(marker_before.clone()).expect("utf-8 marker"))
@@ -3008,21 +3021,16 @@ mod tests {
             marker_before,
             "the rebuild must restore the marker the recipe describes"
         );
-        let after = batch_fingerprints(&third.files);
-        assert!(
-            before
-                .iter()
-                .zip(&after)
-                .any(|(before, after)| before.2 != after.2),
-            "a rebuild must rewrite the batch files"
+        assert_eq!(
+            std::fs::read(&third.files[0].path).expect("rebuilt batch file"),
+            original_batch,
+            "a rebuild must rewrite the batch files from the masters"
         );
-        let after_200 = batch_200_fingerprints(&third.files, &third.batch_200_dir);
-        assert!(
-            before_200
-                .iter()
-                .zip(&after_200)
-                .any(|(before, after)| before.2 != after.2),
-            "a rebuild must rewrite the batch-200 files"
+        let rebuilt_batch_200 = third.batch_200_dir.join(&first_name);
+        assert_eq!(
+            std::fs::read(&rebuilt_batch_200).expect("rebuilt batch-200 file"),
+            original_batch_200,
+            "a rebuild must rewrite the batch-200 files from the masters"
         );
     }
 
