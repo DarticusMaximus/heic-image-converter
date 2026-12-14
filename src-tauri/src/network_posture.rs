@@ -3184,6 +3184,12 @@ fn a_network_primitive_in_a_vendored_target_is_scanned() {
     std::fs::write(root.join("src-tauri/vendor/foo/build.rs"), "fn main() {}\n")
         .expect("vendor build");
 
+    let root_json = serde_json::to_string(&root.display().to_string())
+        .expect("the temp root path encodes as a JSON string");
+    let root_json = root_json
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .expect("serde_json encodes a string with surrounding quotes");
     let metadata = format!(
         r#"{{
             "packages": [
@@ -3191,26 +3197,25 @@ fn a_network_primitive_in_a_vendored_target_is_scanned() {
                     "id": "root",
                     "name": "heic-image-converter",
                     "source": null,
-                    "manifest_path": "{root}/src-tauri/Cargo.toml",
+                    "manifest_path": "{root_json}/src-tauri/Cargo.toml",
                     "build": null,
                     "targets": [
-                        {{ "src_path": "{root}/src-tauri/src/lib.rs" }}
+                        {{ "src_path": "{root_json}/src-tauri/src/lib.rs" }}
                     ]
                 }},
                 {{
                     "id": "foo",
                     "name": "foo",
                     "source": null,
-                    "manifest_path": "{root}/src-tauri/vendor/foo/Cargo.toml",
+                    "manifest_path": "{root_json}/src-tauri/vendor/foo/Cargo.toml",
                     "build": null,
                     "targets": [
-                        {{ "src_path": "{root}/src-tauri/vendor/foo/src/lib.rs" }}
+                        {{ "src_path": "{root_json}/src-tauri/vendor/foo/src/lib.rs" }}
                     ]
                 }}
             ],
             "resolve": {{ "root": "root", "nodes": [] }}
-        }}"#,
-        root = root.display()
+        }}"#
     );
 
     let targets = path_package_scan_targets(&metadata)
