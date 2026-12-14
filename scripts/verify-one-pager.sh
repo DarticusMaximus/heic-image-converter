@@ -19,8 +19,9 @@
 #   1. source exists, is a regular file, and is at most 130 lines
 #   2. exactly eight `## ` headings, each §1 heading exactly once
 #   3. every required phrase present as literal plain text
-#   4. no banned pattern: a 64-hex digest, a versioned artifact filename,
-#      `sudo`, a sandbox-disabling instruction, or a placeholder `Contact:`
+#   4. no banned pattern: a 64-hex digest, a versioned AppImage or Windows zip
+#      filename, `sudo`, a sandbox-disabling instruction, or a placeholder
+#      `Contact:`
 #   5. every relative repository path cited in backticks exists on disk
 #   6. every shell block (info string sh, bash, shell, zsh, dash, or ksh)
 #      passes `bash -n`; every fence starts in column 0, a line closes a fence
@@ -65,6 +66,13 @@ REQUIRED_PHRASES=(
   '2.39'
   'not a public release'
   'Contact:'
+  'Windows x64'
+  'Windows 10/11 x64'
+  'WebView2'
+  'Visual C++'
+  '%APPDATA%\io.darticus.heicconverter\settings.json'
+  'Get-FileHash'
+  '### Windows'
 )
 
 usage() {
@@ -73,9 +81,10 @@ Usage: scripts/verify-one-pager.sh [--source <path>] [--notices <path>]
        scripts/verify-one-pager.sh --selftest
 
 Check the IT one-pager's text rules: line cap, the eight headings, the required
-phrases, the banned patterns (a 64-hex digest, a versioned artifact filename,
-sudo, a sandbox-disabling instruction, a placeholder Contact:), backticked
-repository paths, fenced `sh` blocks, and the notices' `Alpha position:` line.
+phrases, the banned patterns (a 64-hex digest, a versioned AppImage or Windows
+zip filename, sudo, a sandbox-disabling instruction, a placeholder Contact:),
+backticked repository paths, fenced shell blocks, and the notices'
+`Alpha position:` line.
 
   --source <path>   Check this file instead of IT-ONE-PAGER.md at the repository
                     root. The default is resolved from this script's location,
@@ -84,16 +93,19 @@ repository paths, fenced `sh` blocks, and the notices' `Alpha position:` line.
                     THIRD-PARTY-NOTICES.md at the repository root
   --selftest        Write a minimal page and notices file that satisfy the rules
                     in a temp directory, prove the pair passes, then prove
-                    sixteen mutations behave as named: a removed heading, a
-                    ninth `## ` section, a removed required phrase, an added
-                    `sudo` line, a page one line over the cap, a missing or
-                    mismatched `Alpha position:` line, a backticked path that
-                    does not exist, an indented fence, an unterminated shell
-                    fence, a fence-looking line inside a block, `sh extra`,
-                    `bash`, and `SH` language aliases, and an unterminated
-                    non-shell fence must fail by rule name; a closing fence with
-                    trailing spaces, and a four-backtick close of a
-                    three-backtick block, must still pass
+                    twenty cases behave as named (one passing fixture and
+                    nineteen mutations): a removed heading, a ninth `## `
+                    section, a removed required phrase, removed `WebView2`,
+                    every `### Windows` deleted, an added `sudo` line, a page
+                    one line over the cap, a missing or mismatched
+                    `Alpha position:` line, a backticked path that does not
+                    exist, an indented fence, an unterminated shell fence, a
+                    fence-looking line inside a block, `sh extra`, `bash`, and
+                    `SH` language aliases, an appended versioned Windows zip
+                    filename, and an unterminated non-shell fence must fail by
+                    rule name; a closing fence with trailing spaces, and a
+                    four-backtick close of a three-backtick block, must still
+                    pass
   -h, --help        Show this help and exit
 
 The check reads committed text only; it needs no artifact and no network.
@@ -181,6 +193,11 @@ assert_banned_patterns() {
   local artifact_re='heic-image-converter-[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*-x86_64\.AppImage'
   if grep -qE -- "$artifact_re" "$file"; then
     fail "banned pattern" "$label contains a versioned artifact filename; refer to the version in the file name instead"
+  fi
+
+  local windows_zip_re='heic-image-converter-[0-9]+\.[0-9]+\.[0-9]+-windows-x64\.zip'
+  if grep -qE -- "$windows_zip_re" "$file"; then
+    fail "banned pattern" "$label contains a versioned Windows zip filename; refer to the version in the file name instead"
   fi
 
   local sudo_re='(^|[^[:alnum:]_])sudo([^[:alnum:]_]|$)'
@@ -403,8 +420,8 @@ run_selftest() (
 ## What this is
 
 HEIC Image Converter converts HEIC photos to JPEG from a desktop app that runs
-entirely on the machine. This build is for Linux x86-64 and is an alpha; it is
-not a public release.
+entirely on the machine. This build is for Linux x86-64 and Windows x64 and is
+an alpha; it is not a public release.
 
 Contact: the departmental IT team
 
@@ -417,7 +434,8 @@ offers four plain-language quality presets.
 
 Outputs go next to the originals. The originals are not modified, moved, or
 deleted. Settings live in
-${XDG_CONFIG_HOME:-~/.config}/io.darticus.heicconverter/settings.json.
+${XDG_CONFIG_HOME:-~/.config}/io.darticus.heicconverter/settings.json. On
+Windows they live in %APPDATA%\io.darticus.heicconverter\settings.json.
 
 ## The network claim
 
@@ -436,12 +454,26 @@ Alpha position: fixture alpha line, copied verbatim from the notices file.
 Make it executable and run it; no admin password is needed. The fallback when
 FUSE is absent is --appimage-extract-and-run on x86-64 Linux with glibc 2.39.
 
+### Windows
+
+Extract the zip and double-click the exe on Windows 10/11 x64. WebView2
+Evergreen and the Microsoft Visual C++ 2015–2022 Redistributable (x64) are
+required.
+
 ## How to check it yourself
 
 Compare the file's sha256sum with the .sha256 file that came with it.
 
 ```sh
 sha256sum --version
+```
+
+### Windows
+
+Compare the zip's Get-FileHash output with the .sha256 file that came with it:
+
+```powershell
+$hash = (Get-FileHash -Path C:\Users\staff\Downloads\heic-image-converter-windows-x64.zip -Algorithm SHA256).Hash
 ```
 
 ## What this build does not promise
@@ -469,10 +501,16 @@ NOTICES
     printf '\n## Extra section\n\nThis section should not be here.\n'
   } >"$dir/ninth-section.md"
   sed 's/not modified/unmodified/' "$dir/page.md" >"$dir/removed-phrase.md"
+  sed 's/WebView2//g' "$dir/page.md" >"$dir/removed-webview2.md"
+  awk '$0 != "### Windows"' "$dir/page.md" >"$dir/removed-windows-heading.md"
   {
     cat "$dir/page.md"
     printf '\nRun it: sudo ./heic-image-converter.AppImage\n'
   } >"$dir/added-sudo.md"
+  {
+    cat "$dir/page.md"
+    printf '\nDownload heic-image-converter-0.1.0-windows-x64.zip\n'
+  } >"$dir/versioned-windows-zip.md"
 
   local base_lines pad
   base_lines="$(awk 'END { print NR }' "$dir/page.md")"
@@ -599,7 +637,10 @@ NOTICES
   run_case removed-heading 'fail(rule=headings)' "$dir/removed-heading.md"
   run_case ninth-section 'fail(rule=headings)' "$dir/ninth-section.md"
   run_case removed-phrase 'fail(rule=required phrase)' "$dir/removed-phrase.md"
+  run_case removed-webview2 'fail(rule=required phrase)' "$dir/removed-webview2.md"
+  run_case removed-windows-heading 'fail(rule=required phrase)' "$dir/removed-windows-heading.md"
   run_case added-sudo 'fail(rule=banned pattern)' "$dir/added-sudo.md"
+  run_case versioned-windows-zip 'fail(rule=banned pattern)' "$dir/versioned-windows-zip.md"
   run_case over-cap 'fail(rule=line cap)' "$dir/over-cap.md"
   run_licence_case
   run_case missing-path 'fail(rule=repository path)' "$dir/missing-path.md"
