@@ -26,6 +26,9 @@ src-tauri/vendor/heif-bundles/*.zip binary
 *.ps1 text eol=lf
 src-tauri/Cargo.lock text eol=lf
 
+# The source-review test hashes the vendored recipe files over their LF bytes.
+src-tauri/vendor/heif-bundles/recipe/** text eol=lf
+
 # The licence paperwork ships in the Windows zip beside licenses/SHA256SUMS,
 # whose hashes are over the LF bytes. Git for Windows would otherwise check the
 # files out as CRLF, and the sums would fail beside the files they describe.
