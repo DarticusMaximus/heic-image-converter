@@ -531,7 +531,8 @@ when the destination exists, so the publish itself cannot replace a file; the
 `exists()` probe stays only as a fast pre-filter for a friendlier error.
 `overwrite` on keeps plain `rename`. Where hard links are unavailable
 (`ErrorKind::Unsupported`/`PermissionDenied` — some Windows and network
-filesystems), the publish falls back to check-then-rename and the residual race
+filesystems — and, as D34 adds, Windows raw error 1 on FAT32/exFAT), the
+publish falls back to check-then-rename and the residual race
 is named in `BEHAVIOR.md` §2. One `path_key` function — Unicode simple case
 folding over the whole path — is used for the planner's reserved set, the
 `SourceSet`, and the write-site existence guard, so the three cannot drift.
@@ -1337,6 +1338,62 @@ and must not depend on one extractor).
 **Revisit if.** Windows PowerShell 5.1 is dropped as a supported host and
 `Compress-Archive`'s output is proven forward-slash on the only host left, or
 the packaging gate moves to a tool that owns entry naming.
+
+---
+
+## D34 — FAT/exFAT publishes through check-then-rename, and a complete file is never failed by temp cleanup
+
+**Context.** Two Windows publish bugs sat outside the NTFS path the atomic-write
+suite exercises. First, `publish_no_clobber` treated only
+`ErrorKind::Unsupported` and `PermissionDenied` from `hard_link` as "this
+volume has no hard links". FAT32 and exFAT reject `CreateHardLinkW` with
+`ERROR_INVALID_FUNCTION` (raw OS error 1), which Rust maps to an uncategorized
+`ErrorKind` — so on a USB stick or camera card the fallback never ran and every
+output failed with `could not write file`. Second, after `hard_link` succeeded,
+the temp unlink was part of the success path. If `remove_file(temp)` failed —
+plausible on Windows when antivirus or the search indexer holds the freshly
+written file — the row was reported as failed even though the complete file was
+already published at its target and a user could open it.
+
+**Decision.** Split publishing into `publish_via_link`, `publish_fallback`, and
+`lacks_hard_links`. `lacks_hard_links` accepts `Unsupported` and
+`PermissionDenied` as before and, on Windows only, raw OS error 1
+(`ERROR_INVALID_FUNCTION`); those link errors fall through to an existence
+check under the planner's case-folded `path_key` followed by `std::fs::rename`.
+`AlreadyExists` keeps its no-clobber refusal (`could not write file: <name>
+already exists`, existing bytes untouched), and any other link error still
+reports `could not write file: <err>`. When the link succeeds, the unlink is
+attempted once, its result is ignored, and the publish returns success.
+`write_atomic` disarms its `TempCleanup` guard on success, so the remaining
+hidden `.hic-<pid>-<seq>.part` is not deleted later either.
+
+**Consequences.** Writing outputs on FAT32/exFAT works instead of failing on
+every file, with the documented best-effort check-then-rename race: a file
+created between the existence check and the rename can still be replaced. A
+successful link with a failed unlink never reports a complete published file as
+failed; the hidden temp stays on disk and is inert — `scan.rs` skips hidden
+entries, the next write picks a new temp name, and the disarmed guard does not
+remove it — at the cost of an occasional stray `.part` file taking space until
+someone deletes it. A write that fails before a successful publish still removes
+its temp through the guard. The exFAT trigger is unit-proven through the error
+code because no hosted runner has a FAT/exFAT volume; the fallback body is
+tested on NTFS/tmpfs.
+
+**Alternatives.** Treat every link error as "no hard links" (rejected:
+`AlreadyExists` would fall into check-then-rename and could clobber the file
+that appeared); match only `Unsupported`/`PermissionDenied` (rejected: leaves
+FAT32/exFAT failing on every output); fail the row when the temp unlink fails
+(rejected: tells staff a complete, openable file failed); retry or delay on
+unlink failure (rejected: no bound is guaranteed while another process holds
+the file, and the published result is already correct); sweep stray temps on
+next launch (unnecessary for correctness, since they are hidden and the temp
+names are unique).
+
+**Revisit if.** Rust later maps Windows raw error 1 to a categorized kind, so
+the raw-code clause could go dead (the Windows test asserts the kind is
+uncategorized, so the failure is not silent); a platform surfaces a different
+error for a link-less filesystem; or stray `.part` files from unlink failures
+become a support or disk-space problem that justifies a cleanup pass.
 
 ---
 

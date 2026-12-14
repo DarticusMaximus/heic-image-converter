@@ -103,10 +103,14 @@ suite summaries is `docs/verification/2026-11-18/OBSERVATIONS.md`.
   clobbered. With overwrite off the temp file is hard-linked to the target,
   which fails if the name already exists; the row fails with `could not write
   file: <name> already exists` and the existing file keeps its bytes. Where
-  hard links are unavailable (some Windows filesystems, permission-restricted
-  mounts) the publish falls back to an existence check followed by a rename, so
-  the mid-write guarantee is best-effort there: a file created in the window
-  between that check and the rename can still be replaced.
+  hard links are unavailable — `ErrorKind::Unsupported` or `PermissionDenied`,
+  permission-restricted mounts, and on Windows raw OS error 1
+  (`ERROR_INVALID_FUNCTION`, which FAT32 and exFAT return from
+  `CreateHardLinkW`) — the publish falls back to an existence check (using the
+  planner's case-folded `path_key`) followed by `std::fs::rename`, so the
+  mid-write guarantee is best-effort there: a file created in the window
+  between that check and the rename can still be replaced. Any other link
+  failure reports `could not write file: <err>`.
 - Settings persist in a human-readable `settings.json` in the platform
   config directory for `io.darticus.heicconverter`:
   `${XDG_CONFIG_HOME:-~/.config}/io.darticus.heicconverter/settings.json`
@@ -318,7 +322,8 @@ plus arithmetic, so the 6-sample cap is what bounds a settings change; feature
   in queue order, and marks every later queued file cancelled. A file whose
   encode has not yet written is discarded without writing; an encode already
   publishing finishes (one rename with overwrite on, one link plus unlink with
-  it off). No partial or temp file survives, and
+  it off). No partial file survives (a published file whose temp unlink fails
+  can leave an inert hidden temp behind — see Supported conversions), and
   the files on disk are exactly the rows that claim an output. A per-file failure
   is part of that prefix and never truncates it; only cancellation truncates. The
   rail says "Cancelling…" while the request is being acknowledged.
@@ -413,13 +418,21 @@ Output details:
   `std::fs::hard_link` followed by `std::fs::remove_file` of the temp:
   `link(2)` fails when the destination exists, so a file that appears at the
   target during the write survives byte-identical and the row reports
-  `could not write file: <name> already exists`. The leading dot keeps a
-  stray temp invisible to the scan, and the temp is removed on any failure —
-  refused overwrite, short write, failed publish, or a panic between create and
-  publish — so no partial file survives. If the link succeeds and only the
-  unlink fails, the error is reported and the published file stays. This is
-  cancellation safety, not crash durability: there is no `sync_all`, so a power
-  loss can still lose a file the run reported as written.
+  `could not write file: <name> already exists`. When hard links are
+  unavailable — `ErrorKind::Unsupported` or `PermissionDenied`, or on Windows
+  raw OS error 1 (`ERROR_INVALID_FUNCTION`, returned by FAT32 and exFAT) — the
+  publish instead checks for an existing target under the planner's case-folded
+  key and renames the temp, which is best-effort against a file created between
+  that check and the rename. If the link succeeds but the temp unlink fails,
+  the publish still succeeds: the file is complete at its target, the unlink is
+  attempted once and its failure is ignored. The hidden temp stays on disk in
+  that case and is inert: the scan skips hidden entries, the next write uses a
+  new temp name, and the cleanup guard is disarmed on success so it does not
+  delete the temp later. The temp is removed on any failure — refused
+  overwrite, short write, failed publish, or a panic between create and publish
+  — so no partial file survives. This is cancellation safety, not crash
+  durability: there is no `sync_all`, so a power loss can still lose a file the
+  run reported as written.
 
 ### Orientation precedence
 
