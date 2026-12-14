@@ -1916,8 +1916,8 @@ mod tests {
         );
     }
 
-    /// Large enough that observing a half-written `.part` file guarantees the
-    /// writer has not reached the publish step yet.
+    /// Large enough that the writer is still busy writing when the temp file
+    /// is observed, so it has not reached the publish step yet.
     const RACE_PAYLOAD: usize = 64 * 1024 * 1024;
 
     #[test]
@@ -1931,23 +1931,22 @@ mod tests {
             std::thread::spawn(move || write_atomic(&target, &payload, false))
         };
 
-        // Poll for a half-written temp file. While fewer than half the bytes
-        // are on disk the writer is inside `write_all`, so the publish cannot
-        // have happened: creating the target now lands in the race window
-        // deterministically instead of depending on a sleep.
+        // Poll for the temp file to exist. `write_atomic` creates it only
+        // after its `taken_on_disk` pre-check has passed, so its presence
+        // means the target was still absent at the check and the publish is
+        // still ahead — creating the target now lands in the race window
+        // deterministically instead of depending on a sleep. Existence is the
+        // signal rather than partial size because Windows does not expose an
+        // open file's intermediate size through directory metadata; the
+        // 64 MB payload keeps the writer busy while the target is created.
         let deadline = std::time::Instant::now() + Duration::from_secs(60);
         loop {
-            let half_written = partial_files(dir.path()).into_iter().any(|name| {
-                std::fs::metadata(dir.path().join(name))
-                    .map(|meta| meta.len() > 0 && meta.len() < (RACE_PAYLOAD / 2) as u64)
-                    .unwrap_or(false)
-            });
-            if half_written {
+            if !partial_files(dir.path()).is_empty() {
                 break;
             }
             assert!(
                 std::time::Instant::now() < deadline,
-                "the writer finished before a half-written temp file could be observed"
+                "the writer finished before its temp file could be observed"
             );
             std::thread::yield_now();
         }
