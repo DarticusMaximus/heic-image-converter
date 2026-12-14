@@ -275,12 +275,17 @@ package_windows() {
     if command -v unzip >/dev/null 2>&1; then
       unzip -q "$artifact_zip" -d "$artifact_dir"
     else
+      local zip_win artifact_win
+      zip_win="$(cygpath -w "$artifact_zip")"
+      artifact_win="$(cygpath -w "$artifact_dir")"
       "$shell_cmd" -NoLogo -NoProfile -Command \
-        "Expand-Archive -LiteralPath '$artifact_zip' -DestinationPath '$artifact_dir' -Force"
+        "Expand-Archive -LiteralPath '$zip_win' -DestinationPath '$artifact_win' -Force"
     fi
 
-    local top_dirs
+    local -a top_dirs
+    shopt -s nullglob
     top_dirs=("$artifact_dir"/*/)
+    shopt -u nullglob
     [[ "${#top_dirs[@]}" -eq 1 ]] \
       || die "package-windows: the extracted artifact has ${#top_dirs[@]} top-level folders; expected 1"
 
